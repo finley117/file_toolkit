@@ -13,6 +13,7 @@ python -m pip install xxhash pillow-heif piexif exifread
 - `xxhash` 缺失时查重自动回退 MD5（功能不受影响，速度降一个数量级）
 - `pillow-heif` / `piexif` / `exifread` 供照片重命名页使用；缺失时对应格式降级（HEIC 不可用等）
 - `pillow-heif` 会连带安装 `Pillow`（硬依赖），不支持省略
+- **HEIC 是必需能力**：打包脚本会在产物里检查 `pillow_heif` / `libheif`，缺了直接中止——避免产出一个“看着正常、其实 HEIC 不可用”的包。自检报错时，在打包参数里加 `--collect-all pillow_heif` 再打一次
 
 环境要求：Python 3.13（带 tkinter）、PyInstaller 6.x。实测 Python 3.13.14 + PyInstaller 6.21.0 可直接打包。
 
@@ -21,7 +22,7 @@ python -m pip install xxhash pillow-heif piexif exifread
 **推荐直接用脚本**（自动读 `VER`、校验 CHANGELOG、保护 `dist` 里的运行数据）：
 
 ```bat
-python run_tests.py     :: 先跑回归，40 项全绿再打包
+python run_tests.py     :: 先跑回归，全绿再打包
 python build.py         :: 只打 onedir；加 --onefile 同时打 onefile；加 --smoke 打完全自动启一次
 ```
 
@@ -95,3 +96,4 @@ start "" dist\FileToolkit_onedir.exe
 3. 查重(关键字)页：选测试目录 → 故意把「移动到的目录」设成它的子目录 → 应直接弹"路径设置有冲突"
 4. 照片重命名页：3~5 张测试图 → 分析 → 计划表有行 → 执行 2~3 条
 5. 媒体索引页：选一个小目录扫描 → 列表里出现该路径
+6. 照片重命名页：拿一张真实 HEIC 分析一次 → 能看到拍摄日期。若日期缺失且日志写着“未安装 pillow-heif”，说明产物缺 HEIC 支持库（打包自检本应已经拦住）

@@ -8,6 +8,7 @@
 """
 
 import datetime
+import json
 import os
 import shutil
 import struct
@@ -18,15 +19,21 @@ import threading
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+import config                        # noqa: E402
+import dedup_page                    # noqa: E402
+import empty_dirs                    # noqa: E402
 import media_db                      # noqa: E402
+import media_page                    # noqa: E402
+import media_scanner                 # noqa: E402
 import media_query                   # noqa: E402
 import photo_media                   # noqa: E402
 import photo_rename                  # noqa: E402
 from checker_page import CheckerPage  # noqa: E402
 from common import (DEFAULT_ALGO, SRC_BASE, checker_execute,  # noqa: E402
                     checker_groups, checker_plan, compile_keyword_rule, copy_mark,
-                    dedup_analyze, dedup_execute, extract_keyword, scan_tree)
-from util import is_drive_root, long_path, paths_overlap  # noqa: E402
+                    dedup_analyze, dedup_execute, extract_keyword, preflight, scan_rows)
+from util import (is_drive_root, long_path, paths_overlap,  # noqa: E402
+                  scan_files, transfer, unique_path)
 
 PASS = 0
 FAIL = 0
@@ -87,6 +94,22 @@ def test_copy_mark():
 # ---------------------------------------------------------------- 路径
 
 
+def test_config_drop_dirs(tmp):
+    """目录框不再记忆：旧配置里的路径读入时丢掉，其它设置照常。"""
+    print("配置：不记忆目录")
+    p = os.path.join(tmp, "cfg.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"checker": {"base": "D:\\old", "min_kb": 2},
+                   "dedup": {"src": "D:\\a"},
+                   "photo": {"source_dir": "D:\\b", "template": "{date}"}}, f)
+    cfg = config.load(p)
+    check("旧配置里的目录字段被丢掉",
+          "base" not in cfg["checker"] and "src" not in cfg["dedup"]
+          and "source_dir" not in cfg["photo"], cfg)
+    check("其它设置照常保留",
+          cfg["checker"]["min_kb"] == 2 and cfg["photo"]["template"] == "{date}", cfg)
+
+
 def test_paths():
     print("路径校验")
     check("父子目录算重叠", paths_overlap(r"D:\a", r"D:\a\b"))
@@ -102,6 +125,105 @@ def test_paths():
 # ---------------------------------------------------------------- 扫描
 
 
+def test_preflight(tmp):
+    """破坏性操作前的最后一道检查（R-89：目录读不了要给提示、不抛异常）。"""
+    print("执行前的路径检查")
+    a = os.path.join(tmp, "pre_a")
+    empty = os.path.join(tmp, "pre_empty")
+    b = os.path.join(tmp, "pre_b")
+    os.makedirs(a, exist_ok=True)
+    os.makedirs(empty, exist_ok=True)
+    make(os.path.join(b, "x.txt"), 10)
+
+    check("同一目录被拦", bool(preflight(a, [("来源", a)])))
+    check("互相包含被拦", bool(preflight(a, [("来源", os.path.join(a, "sub"))])))
+    check("必须为空但已有内容被拦", bool(preflight(b, [], must_be_empty=True)))
+    check("空目录可以执行", preflight(empty, [], must_be_empty=True) == [],
+          preflight(empty, [], must_be_empty=True))
+    check("空间不足被拦", bool(preflight(a, [], need_bytes=1 << 50)))
+
+    def boom(_p="."):
+        raise PermissionError("无权限")
+
+    orig = os.listdir
+    try:
+        os.listdir = boom
+        problems = preflight(b, [], dst_label="待移除目录", must_be_empty=True)
+    finally:
+        os.listdir = orig
+    check("目录读不了时给提示而不是抛异常",
+          bool(problems) and "无法读取" in problems[0], problems)
+
+
+def test_unique_path(tmp):
+    print("不重名副本")
+    folder = os.path.join(tmp, "uniqdir")
+    os.makedirs(folder, exist_ok=True)
+    check("没有同名时用原名",
+          unique_path(folder, "a.txt") == os.path.join(folder, "a.txt"))
+    make(os.path.join(folder, "a.txt"), 5)
+    check("撞一次加 (2)",
+          unique_path(folder, "a.txt") == os.path.join(folder, "a (2).txt"))
+    make(os.path.join(folder, "a (2).txt"), 5)
+    check("再撞加 (3)",
+          unique_path(folder, "a.txt") == os.path.join(folder, "a (3).txt"))
+
+
+def test_transfer(tmp):
+    print("搬运原语")
+    a = os.path.join(tmp, "tf_a.txt")
+    b = os.path.join(tmp, "tf_b.txt")
+    make(a, 10)
+    ok, why = transfer(a, b)
+    check("移动成功：源已不在、目标在",
+          ok and not os.path.exists(a) and os.path.exists(b), why)
+
+    src2 = os.path.join(tmp, "tf_c.txt")
+    dst2 = os.path.join(tmp, "tf_d.txt")
+    make(src2, 10)
+    make(dst2, 99, fill=b"z")
+    ok2, _ = transfer(src2, dst2)
+    check("目标已存在时拒绝，且不动对方已有的文件",
+          not ok2 and os.path.exists(src2) and os.path.getsize(dst2) == 99, ok2)
+
+    missing = os.path.join(tmp, "tf_e.txt")
+    ok3, _ = transfer(os.path.join(tmp, "tf_missing.txt"), missing)
+    check("源不存在时失败，也不创建目标", not ok3 and not os.path.exists(missing), ok3)
+
+    src3 = os.path.join(tmp, "tf_f.txt")
+    dst3 = os.path.join(tmp, "tf_g.txt")
+    make(src3, 20)
+    ok4, why4 = transfer(src3, dst3, "copy")
+    check("复制模式：两边都在", ok4 and os.path.exists(src3) and os.path.exists(dst3), why4)
+
+
+def test_transfer_cross_disk_cleanup(tmp):
+    """R-67：跨盘 move 是「先 copy 再删源」，中途失败时不能留半个目标、源必须还在。"""
+    print("搬运：跨盘失败清残件")
+    import util as _util
+    src = os.path.join(tmp, "xdisk_a.txt")
+    dst = os.path.join(tmp, "xdisk_b.txt")
+    make(src, 40)
+    src_mtime = os.path.getmtime(src)
+    orig_move = _util.shutil.move
+
+    def fake_cross_disk(s, d):
+        # 模拟跨盘搬运：先写出一部分，再失败（真实 shutil.move 跨盘也会先 copy）
+        with open(d, "wb") as f:
+            f.write(b"half")
+        raise OSError("模拟跨盘搬运失败")
+
+    _util.shutil.move = fake_cross_disk
+    try:
+        ok, why = transfer(src, dst)
+    finally:
+        _util.shutil.move = orig_move
+    check("失败时返回 False", ok is False, why)
+    check("源文件仍在原处且未改动",
+          os.path.exists(src) and os.path.getmtime(src) == src_mtime, why)
+    check("目标端不留半个文件", not os.path.exists(dst), "dst 仍有残留")
+
+
 def test_scan_skip(tmp):
     print("扫描的跳过规则")
     root = os.path.join(tmp, "scan")
@@ -112,8 +234,8 @@ def test_scan_skip(tmp):
     hidden = os.path.join(root, "hidden.txt")
     make(hidden, 2000)
     mark_hidden(hidden)
-    rows, skipped = scan_tree(root, 1024, False, threading.Event(),
-                                 SRC_BASE, lambda n: None)
+    rows, skipped = scan_rows(root, 1024, False, threading.Event(),
+                              SRC_BASE, lambda n: None)
     names = set(os.path.basename(r["path"]) for r in rows)
     check("正常文件被纳入", "keep.txt" in names, names)
     check("子目录里的文件也纳入", "inside.txt" in names, names)
@@ -123,7 +245,252 @@ def test_scan_skip(tmp):
           "hidden.txt" not in names and skipped.get("隐藏/系统", 0) >= 1, skipped)
 
 
+def test_scan_long(tmp):
+    """超长路径：能扫到，且结果里不带 \\?\ 前缀。"""
+    print("超长路径扫描")
+    deep = os.path.join(tmp, "long")
+    for _ in range(10):
+        deep = os.path.join(deep, "d" * 30)
+    os.makedirs(long_path(deep))
+    with open(long_path(os.path.join(deep, "deep.txt")), "w", encoding="utf-8") as f:
+        f.write("x")
+
+    rows, _ = scan_rows(deep, 0, False, threading.Event(), SRC_BASE)
+    check("超长目录里的文件能扫到", len(rows) == 1, len(rows))
+    check("扫出来的路径不带长路径前缀",
+          bool(rows) and not rows[0]["path"].startswith("\\\\?\\"),
+          rows[0]["path"][:8] if rows else "")
+
+
+def test_photo_long_path(tmp):
+    """R-91：深层目录里的照片能被打开（不再一律“读取失败”）。"""
+    print("深层目录读元数据")
+    deep = os.path.join(tmp, "deepmeta")
+    for _ in range(10):
+        deep = os.path.join(deep, "p" * 30)
+    os.makedirs(long_path(deep))
+    p = os.path.join(deep, "a.png")
+    with open(long_path(p), "wb") as f:
+        f.write(b"not a png file")   # 打得开 → “非 PNG”；打不开 → “PNG 读取失败”
+    meta = photo_media.read_meta(p)
+    check("深层路径下的文件能被打开", meta.get("Warning") == "非 PNG", meta.get("Warning"))
+
+
+def test_meta_cache(tmp):
+    """R-92：读取失败不写缓存，重跑分析能重新读一次。"""
+    print("元数据缓存")
+    p = os.path.join(tmp, "cache.jpg")
+    make(p, 10)
+    orig = photo_media._read_meta_uncached
+    state = {"n": 0}
+
+    def fake(_path):
+        state["n"] += 1
+        return photo_media.empty_meta("读取失败" if state["n"] == 1 else "")
+
+    photo_media._read_meta_uncached = fake
+    photo_media._META_CACHE.clear()
+    try:
+        m1 = photo_media.read_meta(p)
+        m2 = photo_media.read_meta(p)
+    finally:
+        photo_media._read_meta_uncached = orig
+        photo_media._META_CACHE.clear()
+    check("失败不缓存，第二次会重新读",
+          state["n"] == 2 and m1["Warning"] == "读取失败" and m2["Warning"] == "",
+          (state["n"], m1["Warning"], m2["Warning"]))
+
+
+def test_meta_warning_buckets(tmp):
+    """没有内嵌日期只做普通提示，不算“元数据异常”。"""
+    print("元数据提示分类")
+    root = os.path.join(tmp, "warnb")
+    os.makedirs(root, exist_ok=True)
+    p = os.path.join(root, "noexif.png")
+    with open(p, "wb") as f:      # 合法 PNG 签名 + 空 IEND，没有 eXIf 块
+        f.write(b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+    logs = []
+    photo_rename.plan_renames([p], "{type}_{date}", date_basis="修改日期",
+                              alternate="保留原文件名", workers=1,
+                              on_log=logs.append)
+    text = "\n".join(logs)
+    check("无 eXIf：走“没有内嵌日期”提示，不算异常",
+          "没有内嵌日期" in text and "元数据异常" not in text, text)
+
+
+def test_rename_folder_case(tmp):
+    """R-93：库里路径大小写与磁盘不一致时，文件夹改名也能同步。"""
+    print("文件夹改名的大小写")
+    dbf = os.path.join(tmp, "case.db")
+    orig = media_db.db_path
+    media_db.db_path = lambda: dbf
+    try:
+        c = media_db.conn()
+        media_db.init_db(c)
+        old_root = os.path.join(tmp, "Shots", "2024")
+        pid = media_db.upsert_scan_path(c, "t", old_root)
+        fp = os.path.join(old_root, "abc123.mp4")
+        media_db.insert_files(c, pid, [(fp, "abc123", "mp4", "video", 1, 1.0)])
+        c.commit()
+
+        new_root = os.path.join(tmp, "Shots", "2025")
+        media_db.rename_folder(c, old_root.lower(), new_root)   # 用小写旧路径改名
+        rows = [r[0] for r in c.execute("SELECT full_path FROM files")]
+        roots = [r[0] for r in c.execute("SELECT root_path FROM scan_paths")]
+        c.close()
+    finally:
+        media_db.db_path = orig
+    check("小写旧路径也能匹配并同步",
+          rows == [os.path.join(new_root, "abc123.mp4")] and roots == [new_root],
+          (rows, roots))
+
+
+def test_media_scan(tmp):
+    print("媒体扫描")
+    root = os.path.join(tmp, "media")
+    make(os.path.join(root, "abc123.mp4"), 10)
+    make(os.path.join(root, "sub", "IMG_2024.jpg"), 10)
+    make(os.path.join(root, "note.txt"), 10)
+    make(os.path.join(root, "Windows", "hidden.mp4"), 10)
+
+    got, cancelled = media_scanner.scan(root, {"video"})
+    names = sorted(os.path.basename(g[0]) for g in got)
+    check("只收勾选的类型", names == ["abc123.mp4"], names)
+    check("系统目录里的文件不进索引", "hidden.mp4" not in names, names)
+    check("没被取消时标记为否", cancelled is False, cancelled)
+
+    got, _ = media_scanner.scan(root, {"video", "photo"})
+    check("多类型一起扫", len(got) == 2, [g[0] for g in got])
+
+    ev = threading.Event()
+    ev.set()
+    got, cancelled = media_scanner.scan(root, {"video"}, cancel=ev)
+    check("取消后立刻返回并标记已取消",
+          got == [] and cancelled is True, (got, cancelled))
+
+
+def test_root_conflict():
+    print("文件夹改名撞已索引根")
+    roots = [r"C:\a\ABC123", r"C:\b"]
+    check("同名（只差大小写）算冲突", media_page.hits_indexed_root(r"c:\A\abc123", roots))
+    check("不同目录不算冲突", not media_page.hits_indexed_root(r"C:\a\ABC124", roots))
+
+
+def test_scan_files(tmp):
+    print("统一遍历")
+    root = os.path.join(tmp, "walk")
+    make(os.path.join(root, "top.txt"), 10)
+    make(os.path.join(root, "sub", "deep.txt"), 10)
+    make(os.path.join(root, "Windows", "win.txt"), 10)
+    make(os.path.join(root, "skip.lnk"), 10)
+
+    def collect(**kw):
+        got, stats = [], {}
+        for path, name, depth, st in scan_files(root, stats=stats, **kw):
+            got.append((name, depth))
+        return sorted(got), stats
+
+    names, stats = collect()
+    check("递归扫描带上子目录", names == [("deep.txt", 1), ("top.txt", 0)], names)
+    check("系统目录不进、快捷方式跳过",
+          stats.get("系统目录") == 1 and stats.get("快捷方式") == 1, stats)
+
+    names, _ = collect(recursive=False)
+    check("单层扫描不含子目录", names == [("top.txt", 0)], names)
+
+    names, stats = collect(min_bytes=100)
+    check("大小门槛生效", names == [] and stats.get("小于阈值") == 2, (names, stats))
+
+    ev = threading.Event()
+    ev.set()
+    got = list(scan_files(root, cancel=ev))
+    check("取消后立刻停", got == [], got)
+
+    skips = []
+    list(scan_files(root, stats={}, on_skip=lambda p, r: skips.append((r, os.path.basename(p)))))
+    check("跳过明细带原因与路径",
+          ("系统目录", "Windows") in skips and ("快捷方式", "skip.lnk") in skips, skips)
+
+
 # ---------------------------------------------------------------- 关键字页
+
+
+def test_junk_scan(tmp):
+    print("清理：扫描空文件夹与小文件")
+    root = os.path.join(tmp, "junk")
+    os.makedirs(os.path.join(root, "a", "b", "c"))
+    os.makedirs(os.path.join(root, "keep"))
+    make(os.path.join(root, "keep", "big.bin"), 2000)
+    make(os.path.join(root, "small.txt"), 10)
+    make(os.path.join(root, "sub", "tiny.txt"), 10)
+    make(os.path.join(root, "sub", "large.txt"), 5000)
+    make(os.path.join(root, "Thumbs.db"), 5000)        # 缩略图缓存：大于阈值也要列出来
+    hidden = os.path.join(root, "hidden.cfg")
+    make(hidden, 5)
+    mark_hidden(hidden)
+
+    items, stats = empty_dirs.scan_junk(root, 1024)
+    dirs = [os.path.relpath(i["path"], root) for i in items if i["kind"] == "dir"]
+    files = sorted(os.path.basename(i["path"]) for i in items
+                   if i["kind"] == "file" and not i.get("thumb"))
+    thumbs = sorted(os.path.basename(i["path"]) for i in items if i.get("thumb"))
+    check("三层空目录从深到浅排好",
+          dirs == [os.path.join("a", "b", "c"), os.path.join("a", "b"), "a"], dirs)
+    check("只列小于阈值的文件（缩略图另算）",
+          files == ["hidden.cfg", "small.txt", "tiny.txt"], files)
+    check("缩略图缓存不看大小，单独列出", thumbs == ["Thumbs.db"], thumbs)
+    hid = [i for i in items if i["path"] == hidden]
+    check("隐藏文件被标记出来", bool(hid) and hid[0]["hidden"] is True, hid)
+    check("有内容的目录不算空",
+          not any(d.startswith("keep") or d == "sub" for d in dirs), dirs)
+
+
+def test_junk_move(tmp):
+    print("清理：移动到回收目录")
+    root = os.path.join(tmp, "junk2")
+    os.makedirs(os.path.join(root, "a", "b"))
+    make(os.path.join(root, "x.tmp"), 5)
+    items, _ = empty_dirs.scan_junk(root, 1024)
+    rec = os.path.join(tmp, "recycle")
+    files_dir, dirs_dir = os.path.join(rec, "files"), os.path.join(rec, "dirs")
+    res = empty_dirs.move_items(items, files_dir, dirs_dir)
+    check("文件与空目录都移走了",
+          res["ok"] == 3 and not os.path.exists(os.path.join(root, "x.tmp"))
+          and not os.path.isdir(os.path.join(root, "a"))
+          and os.path.isfile(os.path.join(files_dir, "x.tmp"))
+          and os.path.isdir(os.path.join(dirs_dir, "b")), res)
+    check("根目录保留", os.path.isdir(root))
+
+    root2 = os.path.join(tmp, "junk2b")
+    os.makedirs(os.path.join(root2, "s1"))
+    os.makedirs(os.path.join(root2, "s2"))
+    make(os.path.join(root2, "s1", "dup.tmp"), 5)
+    make(os.path.join(root2, "s2", "dup.tmp"), 5)
+    items2, _ = empty_dirs.scan_junk(root2, 1024)
+    files_dir2, dirs_dir2 = os.path.join(tmp, "recycle2", "files"), os.path.join(tmp, "recycle2", "dirs")
+    empty_dirs.move_items(items2, files_dir2, dirs_dir2)
+    names = sorted(os.listdir(files_dir2))
+    check("同名文件加序号，不覆盖", names == ["dup (2).tmp", "dup.tmp"], names)
+
+    root3 = os.path.join(tmp, "junk2c")
+    os.makedirs(os.path.join(root3, "p", "q"))
+    items3, _ = empty_dirs.scan_junk(root3, 1024)
+    parent = [i for i in items3 if os.path.basename(i["path"]) == "p"][0]
+    res3 = empty_dirs.move_items([parent], os.path.join(tmp, "recycle3", "files"),
+                                 os.path.join(tmp, "recycle3", "dirs"))
+    check("父目录还有未勾选的子目录时跳过",
+          res3["skipped"] == 1 and os.path.isdir(os.path.join(root3, "p", "q")), res3)
+
+
+def test_scan_errors(tmp):
+    print("遍历：目录读不了")
+    stats, errs = {}, []
+    missing = os.path.join(tmp, "no_such_dir")
+    got = list(scan_files(missing, stats=stats,
+                          on_error=lambda p, e: errs.append(p)))
+    check("不存在的目录不产出条目、计数并回调",
+          got == [] and stats.get("目录无法访问") == 1 and errs == [missing],
+          (stats, errs))
 
 
 def test_dedup(tmp):
@@ -143,6 +510,11 @@ def test_dedup(tmp):
           os.listdir(quar) == ["report_2024_a (2).txt"], os.listdir(quar))
     check("源目录只剩无关文件", os.listdir(src) == ["random.txt"], os.listdir(src))
 
+    check("空目录保持空，不会被转成当前目录", dedup_page.absolute_path("") == "")
+    check("手填的相对路径转成完整路径",
+          dedup_page.absolute_path("out") == os.path.abspath("out"),
+          dedup_page.absolute_path("out"))
+
 
 # ---------------------------------------------------------------- 查重页
 
@@ -154,7 +526,7 @@ def test_checker(tmp):
     make(os.path.join(src, "b.txt"), 800)
     make(os.path.join(src, "c.txt"), 900)
     stop = threading.Event()
-    rows, _ = scan_tree(src, 0, False, stop, SRC_BASE, lambda n: None)
+    rows, _ = scan_rows(src, 0, False, stop, SRC_BASE, lambda n: None)
     groups = checker_groups(rows, 2, stop, DEFAULT_ALGO, False, lambda d, t: None)
     check("找到 1 组重复", len(groups) == 1, len(groups))
     if groups:
@@ -169,6 +541,33 @@ def test_checker(tmp):
 
 
 # ---------------------------------------------------------------- 照片页
+
+
+def test_photo_override(tmp):
+    print("照片：两者取较早 / 手动指定")
+    d = os.path.join(tmp, "ovr")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "abc.jpg")
+    make(p, 10)
+    os.utime(long_path(p), (1577836800, 1577836800))      # 修改时间设为 2020-01-01
+
+    dt, why = photo_media.resolve_date(p, photo_media.empty_meta(), "拍摄日期",
+                                       photo_media.ALTERNATE_EARLIEST)
+    check("两者取较早：修改时间更早时取它",
+          dt is not None and dt.year == 2020, (dt, why))
+
+    row = {"序号": 1, "所在目录": d, "原文件名": "abc.jpg", "新文件名": "",
+           "拍摄日期": "", "相机": "", "状态": "skip", "原因": "",
+           "大小": 10, "大小未知": False}
+    photo_rename.replan_row(row, "{type}_{date}", dt, set())
+    check("手动指定日期后变成可执行",
+          row["状态"] == "ok" and bool(row["新文件名"]) and row["拍摄日期"], row)
+
+    row2 = dict(row, 新文件名="", 状态="ok", 原因="")
+    photo_rename.replan_row(row2, "{type}_{date}", dt, set(), keep_original=True)
+    check("手动选“保持原名”后标成跳过",
+          row2["状态"] == "skip" and row2["新文件名"] == ""
+          and "保持原名" in row2["原因"], row2)
 
 
 def test_param_key():
@@ -193,8 +592,19 @@ def test_photo(tmp):
     meta = {"Camera": "Canon: EOS/R5",
             "DateTimeOriginal": datetime.datetime(2024, 5, 1, 10, 30)}
     stem = photo_rename.build_stem("{camera}_{date}_{time}", meta, ".jpg", original="x")
-    check("相机值非法字符被清理",
-          ":" not in stem and "/" not in stem and "CANON EOS R5" in stem, stem)
+    check("相机值非法字符被清理（斜杠变短横）",
+          ":" not in stem and "/" not in stem and "CANON EOS-R5" in stem, stem)
+
+    ap = {"DateTimeOriginal": datetime.datetime(2024, 5, 1, 10, 30),
+          "Aperture": "f/2.8", "Shutter": "1/500"}
+    s2 = photo_rename.build_stem("{aperture}_{shutter}_{date}", ap, ".jpg")
+    check("光圈 / 快门的斜杠变成短横", s2 == "F-2.8_1-500_20240501", s2)
+
+    s3 = photo_rename.build_stem("{type}__{date}", ap, ".jpg")
+    check("没有空变量时保留手写分隔符", s3 == "IMG__20240501", s3)
+
+    s4 = photo_rename.build_stem("{type}_{camera}_{date}", ap, ".jpg")
+    check("有变量取值为空时才折叠分隔符", s4 == "IMG_20240501", s4)
 
     sd = os.path.join(tmp, "skip")
     os.makedirs(sd, exist_ok=True)
@@ -216,6 +626,16 @@ def test_photo(tmp):
                                      alternate="保留原文件名", workers=1)
     check("计划里状态为 ok", bool(rows) and rows[0]["状态"] == "ok", rows[:1])
 
+    plan_csv = os.path.join(tmp, "plan_check.csv")
+    try:
+        photo_rename.write_plan_csv(rows, plan_csv)
+        with open(plan_csv, encoding="utf-8-sig") as f:
+            head = f.readline().strip().split(",")
+        ok = os.path.isfile(plan_csv) and head == photo_rename.PLAN_FIELDS
+    except Exception as e:      # 内部字段没被忽略时这里会抛 ValueError
+        ok, head = False, str(e)
+    check("计划报表能正常写出（内部字段不报错）", ok, head)
+
     rdir = os.path.join(tmp, "report")
     os.makedirs(rdir, exist_ok=True)
     bad = [dict(rows[0], **{"大小": 999})]
@@ -236,6 +656,13 @@ def test_photo(tmp):
     os.makedirs(os.path.join(d, "x.jpg"), exist_ok=True)
     got = photo_rename.unique_name("x", ".jpg", set(), directory=d)
     check("同名文件夹不被覆盖", got == "x_001.jpg", got)
+
+    # R-84：保留名判断统一后，两处结论一致
+    check("保留名判断一致",
+          photo_rename.sanitize_check("CON")[0] is False
+          and photo_rename.sanitize_check("CONSOLE")[0] is True
+          and media_page.MediaPage._valid_name("CON.txt") is False
+          and media_page.MediaPage._valid_name("console.mp4") is True, None)
 
     u = os.path.join(src, "u.jpg")
     make(u, 50)
@@ -276,10 +703,15 @@ def test_media_db(tmp):
     try:
         c = media_db.conn()
         media_db.init_db(c)
+        check("没有路径时没有最后扫描日期", media_db.last_scanned_at(c) == "",
+              media_db.last_scanned_at(c))
         root_a = os.path.join(tmp, "diskA")
         root_b = os.path.join(tmp, "diskB")
         pa = media_db.upsert_scan_path(c, "盘A", root_a)
         pb = media_db.upsert_scan_path(c, "盘B", root_b)
+        check("最后扫描日期按本地日期给出",
+              media_db.last_scanned_at(c) == datetime.date.today().strftime("%Y-%m-%d"),
+              media_db.last_scanned_at(c))
         media_db.insert_files(c, pa, [
             (os.path.join(root_a, "abc123.mp4"), "abc123", "mp4", "video", 10, 1.0),
             (os.path.join(root_a, "zzz.mp4"), "zzz", "mp4", "video", 20, 2.0),
@@ -358,6 +790,50 @@ def test_media_db(tmp):
         media_db.db_path = orig
 
 
+def test_db_commit_flag(tmp):
+    """R-56：批量改名时由调用方统一提交，数据库层不自己 commit。"""
+    print("批量改名：整批提交")
+    dbfile = os.path.join(tmp, "media_commit.db")
+    orig = media_db.db_path
+    media_db.db_path = lambda: dbfile
+    try:
+        c = media_db.conn()
+        media_db.init_db(c)
+        pid = media_db.upsert_scan_path(c, "测试", os.path.join(tmp, "root"))
+        old = os.path.join(tmp, "root", "abc123.mp4")
+        media_db.insert_files(c, pid, [(old, "abc123", "mp4", "video", 10, 1.0)])
+        c.commit()
+
+        new = os.path.join(tmp, "root", "abc999.mp4")
+        found = media_db.rename_file_to_keyword(c, old, new, "ABC999", commit=False)
+        other = media_db.conn()
+        unseen = other.execute('SELECT COUNT(*) FROM files WHERE full_path=?',
+                               (new,)).fetchone()[0]
+        other.close()
+        c.commit()
+        c2 = media_db.conn()
+        seen = c2.execute('SELECT COUNT(*) FROM files WHERE full_path=?',
+                          (new,)).fetchone()[0]
+        c2.close()
+        check("整批提交：提交前别的连接看不到，提交后才可见",
+              found and unseen == 0 and seen == 1, (found, unseen, seen))
+
+        # R-79：批量改名时孤儿关键字留到统一清理，不在每个文件上清一次
+        newer = os.path.join(tmp, "root", "abc777.mp4")
+        media_db.rename_file_to_keyword(c, new, newer, "ABC777", commit=False, cleanup=False)
+        orphan = c.execute('SELECT COUNT(*) FROM keywords WHERE word=?',
+                           ("ABC999",)).fetchone()[0]
+        media_db.cleanup_orphan_keywords(c)
+        left = c.execute('SELECT COUNT(*) FROM keywords WHERE word=?',
+                         ("ABC999",)).fetchone()[0]
+        c.commit()
+        check("批量改名：孤儿关键字留到统一清理",
+              orphan == 1 and left == 0, (orphan, left))
+        c.close()
+    finally:
+        media_db.db_path = orig
+
+
 # ---------------------------------------------------------------- 照片/视频元数据
 
 
@@ -426,8 +902,10 @@ def test_photo_meta(tmp):
           "%s != %s" % (m5["DateTimeOriginal"], expect))
 
     # 日期基准与备选回退
+    exp_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(plain))
     dt, _ = photo_media.resolve_date(plain, m2, "拍摄日期", "修改日期")
-    check("无 EXIF 时回退修改日期", dt is not None)
+    check("无 EXIF 时回退修改日期", dt is not None and dt.date() == exp_mtime.date(),
+          (dt, exp_mtime))
     dt2, _ = photo_media.resolve_date(jpg, m, "拍摄日期", "保留原文件名")
     check("有 EXIF 时优先拍摄日期",
           dt2 == datetime.datetime(2024, 5, 1, 10, 30))
@@ -524,14 +1002,32 @@ def main():
         test_media_keywords()
         test_csv_export(tmp)
         test_copy_mark()
+        test_config_drop_dirs(tmp)
         test_paths()
+        test_preflight(tmp)
+        test_unique_path(tmp)
+        test_transfer(tmp)
+        test_transfer_cross_disk_cleanup(tmp)
         test_scan_skip(tmp)
+        test_junk_scan(tmp)
+        test_junk_move(tmp)
+        test_scan_files(tmp)
+        test_scan_errors(tmp)
+        test_scan_long(tmp)
+        test_photo_long_path(tmp)
+        test_meta_cache(tmp)
+        test_meta_warning_buckets(tmp)
+        test_rename_folder_case(tmp)
+        test_media_scan(tmp)
+        test_root_conflict()
         test_dedup(tmp)
         test_checker(tmp)
         test_param_key()
         test_photo(tmp)
+        test_photo_override(tmp)
         test_timezone()
         test_media_db(tmp)
+        test_db_commit_flag(tmp)
         test_photo_meta(tmp)
         test_heic(tmp)
     finally:

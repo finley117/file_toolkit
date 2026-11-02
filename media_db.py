@@ -184,6 +184,12 @@ def list_paths(c):
                      'ORDER BY id').fetchall()
 
 
+def last_scanned_at(c):
+    """最近一次扫描的日期（本地时间）；一条路径都没有时返回空串。"""
+    row = c.execute("SELECT MAX(date(scanned_at, 'localtime')) FROM scan_paths").fetchone()
+    return (row[0] or '') if row else ''
+
+
 def path_exists(c, path_id):
     return c.execute('SELECT 1 FROM scan_paths WHERE id=?', (path_id,)).fetchone() is not None
 
@@ -233,7 +239,7 @@ def list_path_keywords(c, path_id):
     return result
 
 
-def _cleanup_orphan_keywords(c):
+def cleanup_orphan_keywords(c):
     c.execute('DELETE FROM keywords WHERE id NOT IN (SELECT keyword_id FROM file_keywords)')
 
 
@@ -247,7 +253,7 @@ def delete_file_by_path(c, full_path):
     if not row:
         return False
     c.execute('DELETE FROM files WHERE id=?', (row[0],))
-    _cleanup_orphan_keywords(c)
+    cleanup_orphan_keywords(c)
     _refresh_count(c, row[1])
     c.commit()
     return True
@@ -354,7 +360,13 @@ def apply_rule_to_keywords(c, rule, on_progress=None, cancel=None):
     return True
 
 
-def rename_file_to_keyword(c, old_path, new_path, word):
+def rename_file_to_keyword(c, old_path, new_path, word, commit=True, cleanup=True):
+    """把文件改成新路径并只保留给定关键字。
+
+    commit=False 时不在本函数里提交，由调用方整批提交（批量改名用它省掉落盘次数）；
+    cleanup=False 时也不清理孤儿关键字，由调用方整批结束时清一次
+    （否则每个文件都要扫一遍关键字表，文件多时代价按“文件数 × 关键字数”放大）。
+    """
     row = c.execute('SELECT id FROM files WHERE full_path=?', (old_path,)).fetchone()
     if not row:
         return False
@@ -367,24 +379,32 @@ def rename_file_to_keyword(c, old_path, new_path, word):
     kid = c.execute('SELECT id FROM keywords WHERE word=?', (word,)).fetchone()[0]
     c.execute('INSERT OR IGNORE INTO file_keywords(file_id, keyword_id) VALUES(?,?)', (fid, kid))
     _save_manual(c, fid)
-    _cleanup_orphan_keywords(c)
-    c.commit()
+    if cleanup:
+        cleanup_orphan_keywords(c)
+    if commit:
+        c.commit()
     return True
 
 
 def rename_folder(c, old_dir, new_dir):
-    """目录改名后同步库内路径，返回无法更新的索引根数量（UNIQUE 冲突）。"""
+    """目录改名后同步库内路径，返回无法更新的索引根数量（UNIQUE 冲突）。
+
+    比较不区分大小写：库里的路径大小写可能与磁盘不一致（换机器、手工改过），
+    用 == / startswith 会漏掉；切片仍按原字符串长度，不会截错（R-93）。
+    """
     old_dir = old_dir.rstrip('\\/')
-    old_prefix = old_dir + os.sep
+    old_low = old_dir.lower()
+    old_prefix = old_low + os.sep
     for fid, fp in c.execute('SELECT id, full_path FROM files').fetchall():
-        if fp.startswith(old_prefix):
+        if fp.lower().startswith(old_prefix):
             c.execute('UPDATE files SET full_path=? WHERE id=?',
                       (new_dir + fp[len(old_dir):], fid))
     conflicts = 0
     for pid, rp in c.execute('SELECT id, root_path FROM scan_paths').fetchall():
-        if rp == old_dir:
+        low = rp.lower()
+        if low == old_low:
             new_root = new_dir
-        elif rp.startswith(old_prefix):
+        elif low.startswith(old_prefix):
             new_root = new_dir + rp[len(old_dir):]
         else:
             continue

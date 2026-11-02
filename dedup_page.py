@@ -15,6 +15,11 @@ from common import APP, _KEYWORD_HINT, dedup_analyze, dedup_execute, preflight
 from page_base import PageBase
 
 
+def absolute_path(path):
+    """空串原样返回（空串转路径会变成当前目录）；其余转成完整路径。"""
+    return os.path.abspath(path) if path else path
+
+
 class DedupPage(PageBase):
     tag = "ded"
 
@@ -22,6 +27,7 @@ class DedupPage(PageBase):
         self.cfg = app.cfg                 # 与 App 共用同一份配置字典（要在 super 之前，_build_ui 会读）
         super().__init__(parent, app)
         self.cancel = threading.Event()
+        self.worker = None                 # 当前后台线程，关窗时用来等它收尾
         self._build_ui(parent)
         self._load_cfg()
 
@@ -33,7 +39,6 @@ class DedupPage(PageBase):
 
         grid = ttk.Frame(wrap)
         grid.pack(fill="x")
-        grid.columnconfigure(1, weight=1)
         self.var_src = tk.StringVar()
         self.var_dst = tk.StringVar()
         self.var_quar = tk.StringVar()
@@ -41,7 +46,8 @@ class DedupPage(PageBase):
                                           ("移动到的目录", self.var_dst),
                                           ("hash 重复文件", self.var_quar))):
             ttk.Label(grid, text=label, width=13).grid(row=i, column=0, sticky="w", pady=3)
-            ttk.Entry(grid, textvariable=var).grid(row=i, column=1, sticky="ew", padx=8, pady=3)
+            ttk.Entry(grid, textvariable=var, width=56).grid(
+                row=i, column=1, sticky="w", padx=8, pady=3)
             ttk.Button(grid, text="选择…", width=8,
                        command=lambda v=var: self._pick(v)).grid(row=i, column=2, pady=3)
 
@@ -90,13 +96,17 @@ class DedupPage(PageBase):
         self.btn_start.config(state="normal" if flag else "disabled")
         self.btn_stop.config(state="disabled")
 
+    def request_stop(self):
+        """关窗前让本页的分析/移动停下来（R-66）。"""
+        self.cancel.set()
+        return self.worker
+
     def _load_cfg(self):
+        # 目录框不记忆：每次启动都是空的
         cfg = self.cfg
-        self.var_src.set(str(config.get_value(cfg, "dedup.src", "")))
-        self.var_dst.set(str(config.get_value(cfg, "dedup.dst", "")))
-        self.var_quar.set(str(config.get_value(cfg, "dedup.quar", "")))
         try:
-            self.var_minsize.set(int(config.get_value(cfg, "dedup.min_kb", 0)))
+            self.var_minsize.set(int(config.get_value(
+                cfg, "dedup.min_kb", config.DEFAULTS["dedup"]["min_kb"])))
         except (TypeError, ValueError):
             pass
         keep = str(config.get_value(cfg, "dedup.keep", "最早优先"))
@@ -106,9 +116,6 @@ class DedupPage(PageBase):
     def save_cfg(self):
         cfg = self.cfg
         config.set_value(cfg, "dedup.keyword_rule", self.var_rule.get().strip())
-        config.set_value(cfg, "dedup.src", self.var_src.get().strip())
-        config.set_value(cfg, "dedup.dst", self.var_dst.get().strip())
-        config.set_value(cfg, "dedup.quar", self.var_quar.get().strip())
         try:
             config.set_value(cfg, "dedup.min_kb", int(self.var_minsize.get()))
         except (TypeError, ValueError):
@@ -146,9 +153,10 @@ class DedupPage(PageBase):
 
     def _log(self, msg):
         self.log.configure(state="normal")
-        self.log.insert("end", f"{datetime.now():%H:%M:%S}  {msg}\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+        try:
+            self.append_log(self.log, f"{datetime.now():%H:%M:%S}  {msg}")
+        finally:
+            self.log.configure(state="disabled")
 
     def handle(self, kind, payload):
         if kind == "log":
@@ -171,6 +179,7 @@ class DedupPage(PageBase):
             self.app.mb.showerror(APP, payload)
 
     def _paths(self):
+        """取出三个目录；手填的相对路径转成完整路径并写回界面（R-71）。"""
         src = self.var_src.get().strip()
         dst = self.var_dst.get().strip()
         quar = self.var_quar.get().strip()
@@ -178,6 +187,8 @@ class DedupPage(PageBase):
             dst = os.path.abspath(src) + "_sorted"
         if src and not quar:
             quar = os.path.abspath(src) + "_dup_hash"
+        src, dst, quar = absolute_path(src), absolute_path(dst), absolute_path(quar)
+        self.var_src.set(src)
         self.var_dst.set(dst)
         self.var_quar.set(quar)
         return src, dst, quar
@@ -237,13 +248,16 @@ class DedupPage(PageBase):
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动分析线程：%s" % e)
             self.app.mb.showerror(APP, "无法启动分析线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _confirm(self, r):
         if r.get("stopped"):
@@ -258,7 +272,13 @@ class DedupPage(PageBase):
                  f"· 内容完全相同 {c.get('隔离', 0)} 个 → {quar}",
                  f"· 不动 {c.get('不动', 0)} 个"]
         for label, d in (("移动到的目录", dst), ("hash 重复文件", quar)):
-            if os.path.isdir(d) and os.listdir(d):
+            try:
+                has_content = os.path.isdir(d) and bool(os.listdir(d))
+            except OSError as e:
+                # 读不了就说明一下，别让整个确认框消失（R-71）
+                lines.append(f"· 提示：{label} 无法读取（{e}），可能已有内容")
+                continue
+            if has_content:
                 lines.append(f"· 提示：{label} 已有内容，将追加进去，同名文件跳过")
         sample = [x for x in r["rows"] if x["动作"] != "不动"][:10]
         if sample:
@@ -287,13 +307,16 @@ class DedupPage(PageBase):
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动执行线程：%s" % e)
             self.app.mb.showerror(APP, "无法启动执行线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _on_stop(self):
         if self.app.busy:

@@ -4,11 +4,12 @@
 """
 
 import csv
+import datetime
 import os
 import re
 
 import photo_media
-from util import long_path, transfer
+from util import is_reserved_name, long_path, scan_files, transfer
 
 TEMPLATE_VARS = [
     ("{type}", "文件类型（IMG 照片 / VID 视频）"),
@@ -25,13 +26,12 @@ TEMPLATE_VARS = [
 
 ILLEGAL_CHARS = set('<>:"/\\|?*')
 CONTROL_CHARS = {chr(i) for i in range(32)}
-RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
-    "%s%d" % (p, i) for p in ("COM", "LPT") for i in range(1, 10)
-}
 MAX_STEM_LEN = 120
 
-# 这些 Warning 属于"正常缺失"，不进异常汇总（仍写入每行的原因列）
-_NORMAL_WARNINGS = {"无 EXIF", "格式无 EXIF", "EXIF 无拍摄日期", "无拍摄日期"}
+# 文件里本来就没写日期：不算异常，只作为“没有内嵌日期”汇总（仍写入每行的原因列）
+_MISSING_WARNINGS = {"无 EXIF", "格式无 EXIF", "EXIF 无拍摄日期", "无拍摄日期",
+                     "PNG 无 eXIf 块", "容器无 creation_time",
+                     "ffprobe 无 creation_time", "HEIC 无 EXIF"}
 
 PLAN_FIELDS = ["序号", "所在目录", "原文件名", "新文件名", "拍摄日期",
                "相机", "状态", "原因", "大小"]
@@ -98,8 +98,13 @@ def _split_braces(tpl):
 
 
 def _clean_value(value):
-    """把元数据值里 Windows 不允许的字符替换为空格，避免整行被判非法。"""
+    """把元数据值里 Windows 不允许的字符替换掉，避免整行被判非法。
+
+    斜杠在 EXIF 值里是“分隔”语义（f/2.8、1/500），换成短横比换成空格可读；
+    其余非法字符仍然换成空格。
+    """
     s = '' if value is None else str(value)
+    s = s.replace('/', '-').replace('\\', '-')
     s = ''.join(' ' if (ch in ILLEGAL_CHARS or ch in CONTROL_CHARS) else ch for ch in s)
     return ' '.join(s.split()).strip(' .')
 
@@ -107,8 +112,9 @@ def _clean_value(value):
 def build_stem(tpl, meta, ext, original=""):
     """按模板渲染主体名（不含扩展名），并转大写、清理首尾空格与点。
 
-    变量取不到值时，替换为空串；随后折叠因此产生的连续分隔符与首尾分隔符，
-    避免出现 "VID_20240501_103000_" 这种悬空下划线。
+    变量取不到值时替换为空串；只有这种情况下才折叠由此产生的连续分隔符与首尾分隔符，
+    避免出现 "VID_20240501_103000_" 这种悬空下划线。没有空值时，用户手写的
+    "__" / "_-_" 一律原样保留。
     """
     is_video = ext.lower() in photo_media.VIDEO_EXTS
     dt = meta.get("DateTimeOriginal")
@@ -128,7 +134,10 @@ def build_stem(tpl, meta, ext, original=""):
     for key, val in values.items():
         stem = stem.replace(key, val)
 
-    stem = _collapse_empty_parts(stem)
+    # 只看模板里真正用到的变量：有取不到值的才收拾分隔符，
+    # 否则用户手写的 "__" / "_-_" 原样保留（R-69）
+    if any(values[key] == "" for key in values if key in tpl):
+        stem = _collapse_empty_parts(stem)
     stem = stem.strip(" .")
     return stem.upper()
 
@@ -153,7 +162,7 @@ def sanitize_check(stem):
         return False, "名称含非法字符：%s" % " ".join(repr(c) for c in bad)
     if len(stem) > MAX_STEM_LEN:
         return False, "名称过长（%d > %d）" % (len(stem), MAX_STEM_LEN)
-    if stem.split(".")[0].upper() in RESERVED_NAMES:
+    if is_reserved_name(stem):
         return False, "名称是系统保留字"
     return True, ""
 
@@ -162,7 +171,7 @@ def unique_name(stem, ext, taken, own_name=None, directory=None):
     """在 taken 集合内消解重名：stem、stem_001、stem_002……
 
     taken 里应包含「本批次所有文件的当前名」与「已分配的新名」，
-    因此永远不会覆盖任何已存在的文件。
+    因此永远不会覆盖任何已存在的文件；整批范围内名字唯一（不分目录）。
     directory 给出时，还会再查一次磁盘——同名的文件夹、分析后新放进来的文件
     不在 taken 里，只靠集合会漏判。
 
@@ -212,23 +221,15 @@ def parse_skip_extensions(text):
     return out
 
 
-def _is_link(path):
-    """符号链接 / Windows junction：不跟随，避免重复扫描或绕圈。"""
-    try:
-        if os.path.islink(path):
-            return True
-        isjunction = getattr(os.path, "isjunction", None)
-        return bool(isjunction and isjunction(path))
-    except OSError:
-        return False
-
-
 def collect_files(root, include_subdir, skip_extensions=None, on_log=None):
-    """收集待处理文件。返回 (paths, skipped_info)。"""
+    """收集待处理文件。返回 (paths, skipped_info)。
+
+    遍历、长路径、链接 / 系统目录的跳过都在 util.scan_files；这里只按扩展名取舍。
+    """
     skip = set(skip_extensions or ())
     skip_suffixes = tuple(skip)
     paths = []
-    skipped = {"不支持格式": 0, "已跳过扩展名": 0, "读取失败": 0}
+    skipped = {"不支持格式": 0, "已跳过扩展名": 0}
 
     def accept(name):
         lower = name.lower()
@@ -241,38 +242,14 @@ def collect_files(root, include_subdir, skip_extensions=None, on_log=None):
             return False
         return True
 
-    def onerror(err):
-        skipped["读取失败"] += 1
+    def on_error(cur, err):
         if on_log:
-            on_log("[!] 无法读取目录: %s (%s)"
-                   % (getattr(err, "filename", ""), err))
+            on_log("[!] 无法读取目录: %s (%s)" % (cur, err))
 
-    if include_subdir:
-        for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
-            dirnames[:] = [d for d in dirnames
-                           if not _is_link(os.path.join(dirpath, d))]
-            for name in filenames:
-                full = os.path.join(dirpath, name)
-                if _is_link(full):
-                    continue
-                if accept(name):
-                    paths.append(full)
-    else:
-        try:
-            names = os.listdir(root)
-        except OSError as e:
-            skipped["读取失败"] += 1
-            if on_log:
-                on_log("[!] 无法读取目录: %s (%s)" % (root, e))
-            names = []
-        for name in names:
-            full = os.path.join(root, name)
-            if _is_link(full):
-                continue
-            if not os.path.isfile(full):
-                continue
-            if accept(name):
-                paths.append(full)
+    for path, name, _depth, _st in scan_files(root, recursive=include_subdir,
+                                              on_error=on_error, stats=skipped):
+        if accept(name):
+            paths.append(path)
     paths.sort()
     if on_log:
         on_log("[i] 收集 %d 个文件，跳过 %s" % (len(paths), skipped))
@@ -296,7 +273,7 @@ def plan_renames(paths, tpl, date_basis=None, alternate=None, workers=None,
     date_basis = date_basis or photo_media.DATE_BASIS_SHOOT
     alternate = alternate or photo_media.ALTERNATE_KEEP
 
-    # 先把本批次所有文件的当前名登记，避免新名撞上某个文件的现名
+    # 先把本批次所有文件的当前名登记，避免新名撞上某个文件的现名（整批统一，不分目录）
     taken = set()
     for p in paths:
         taken.add(os.path.basename(p).lower())
@@ -314,6 +291,7 @@ def plan_renames(paths, tpl, date_basis=None, alternate=None, workers=None,
 
     rows = []
     warn_stat = {}
+    lack_stat = {}
     stopped = False
     for idx, path in enumerate(paths, 1):
         if cancel is not None and idx % 50 == 0 and cancel.is_set():
@@ -325,13 +303,15 @@ def plan_renames(paths, tpl, date_basis=None, alternate=None, workers=None,
         size = 0
         size_unknown = False
         try:
-            size = os.path.getsize(path)
+            size = os.path.getsize(long_path(path))
         except OSError:
             size_unknown = True
 
         meta = metas.get(path) or photo_media.empty_meta("读取失败")
         warn = (meta.get("Warning") or "").strip()
-        if warn and warn not in _NORMAL_WARNINGS:
+        if warn in _MISSING_WARNINGS:
+            lack_stat[warn] = lack_stat.get(warn, 0) + 1
+        elif warn:
             warn_stat[warn] = warn_stat.get(warn, 0) + 1
         dt, why = photo_media.resolve_date(path, meta, date_basis, alternate)
 
@@ -387,11 +367,55 @@ def plan_renames(paths, tpl, date_basis=None, alternate=None, workers=None,
             on_log("[!] 分析已停止：已处理 %d/%d，可执行 %d" % (len(rows), total, ok_n))
         else:
             on_log("[i] 计划完成：可执行 %d，跳过 %d" % (ok_n, skip_n))
+        if lack_stat:
+            detail = "，".join("%s %d" % (k, v) for k, v in
+                              sorted(lack_stat.items(), key=lambda kv: (-kv[1], kv[0])))
+            on_log("[i] %d 个文件没有内嵌日期：%s（用备选日期源或跳过，明细见报表“原因”列）"
+                   % (sum(lack_stat.values()), detail))
         if warn_stat:
             detail = "，".join("%s %d" % (k, v) for k, v in
                               sorted(warn_stat.items(), key=lambda kv: (-kv[1], kv[0])))
             on_log("[!] 元数据异常 %d 个文件：%s" % (sum(warn_stat.values()), detail))
     return rows
+
+
+def replan_row(row, tpl, dt, taken, keep_original=False):
+    """按手动指定的日期重算一行（右键菜单用），原地更新并返回。
+
+    dt 为 None 且 keep_original 为 False 时视为取不到日期，标成跳过。
+    taken 应是「除本行之外」已占用的名字，unique_name 会继续往里登记。
+    """
+    directory = row["所在目录"]
+    name = row["原文件名"]
+    ext = os.path.splitext(name)[1].lower()
+    row["新文件名"] = ""
+    row["状态"] = "skip"
+    row["原因"] = ""
+
+    if keep_original:
+        row["原因"] = "手动：保持原名"
+        return row
+    if dt is None:
+        row["原因"] = "手动指定：取不到日期"
+        return row
+
+    meta = dict(photo_media.read_meta(os.path.join(directory, name)))
+    meta["DateTimeOriginal"] = dt
+    row["拍摄日期"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+    row["相机"] = meta.get("Camera", "") or row.get("相机", "")
+
+    stem = build_stem(tpl, meta, ext, original=os.path.splitext(name)[0])
+    fine, why = sanitize_check(stem)
+    if not fine:
+        row["原因"] = why
+        return row
+    new_name = unique_name(stem, ext, taken, own_name=name, directory=directory)
+    row["新文件名"] = new_name
+    if new_name.lower() == name.lower():
+        row["原因"] = "名称未变化"
+        return row
+    row["状态"] = "ok"
+    return row
 
 
 def report_dir_for(root):
@@ -405,9 +429,14 @@ def report_dir_for(root):
 
 
 def write_plan_csv(rows, path):
+    """写出计划报表。
+
+    行里除报表字段外还有内部字段（如“大小未知”），写报表时忽略即可，
+    否则 DictWriter 会直接抛 ValueError。
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=PLAN_FIELDS)
+        w = csv.DictWriter(f, fieldnames=PLAN_FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
     return path
@@ -419,8 +448,6 @@ def apply_plan(rows, report_dir, on_progress=None, on_log=None, cancel=None):
     plan.csv 只是核对报表，执行不回读它；cancel 为 threading.Event，
     置位后停止后续条目（已完成的保留在台账里）。
     """
-    import datetime
-
     todo = [r for r in rows if (r.get("状态") or "").strip() == "ok"]
     if on_log:
         on_log("[i] 待执行 %d 条" % len(todo))
@@ -463,8 +490,8 @@ def apply_plan(rows, report_dir, on_progress=None, on_log=None, cancel=None):
                     raise RuntimeError("文件已变化（大小不符）")
                 if os.path.exists(long_path(dst)) and os.path.normcase(src) != os.path.normcase(dst):
                     raise FileExistsError("目标已存在")
-                moved, why = transfer(src, dst)
-                if not moved:
+                ok, why = transfer(src, dst)
+                if not ok:
                     raise RuntimeError(why)
                 rec["结果"] = "成功"
                 done += 1

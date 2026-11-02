@@ -13,7 +13,14 @@ import media_db as db
 import media_query
 import media_scanner as scanner
 from page_base import PageBase
-from util import long_path, paths_overlap, transfer
+from util import (SKIP_DIRS, human_size, is_reserved_name, long_path, norm_path,
+                  paths_overlap, transfer)
+
+
+def hits_indexed_root(target, roots):
+    """目标路径是否正好等于某个已索引根（大小写、分隔符不敏感）。"""
+    t = norm_path(target)
+    return any(norm_path(r) == t for r in roots)
 
 
 class MediaPage(PageBase):
@@ -24,6 +31,7 @@ class MediaPage(PageBase):
         super().__init__(parent, app)
         self.scan_cancel = None
         self.scan_thread = None
+        self.rule_thread = None
         self.rule_cancel = threading.Event()
         self.dups = []
         self.current_rows = []
@@ -135,16 +143,7 @@ class MediaPage(PageBase):
         self.app.post(self.tag, 'log', msg)
 
     def _write_log(self, msg):
-        try:
-            if not self.log.winfo_exists():
-                return
-            self.log.insert('end', msg + '\n')
-            lines = int(self.log.index('end-1c').split('.')[0])
-            if lines > 2000:
-                self.log.delete('1.0', '%d.0' % (lines - 2000 + 1))
-            self.log.see('end')
-        except tk.TclError:
-            pass
+        self.append_log(self.log, msg)
 
     def handle(self, kind, payload):
         if kind == 'log':
@@ -176,10 +175,15 @@ class MediaPage(PageBase):
 
     def _update_status(self):
         c = db.conn()
-        fc = c.execute('SELECT COUNT(*) FROM files').fetchone()[0]
-        kc = c.execute('SELECT COUNT(*) FROM keywords').fetchone()[0]
+        # 只数“仍被文件引用”的关键字：重扫描 / 删路径留下的孤儿不该算进总数（R-90）
+        fc, kc = c.execute(
+            'SELECT (SELECT COUNT(*) FROM files), '
+            '(SELECT COUNT(DISTINCT keyword_id) FROM file_keywords)').fetchone()
+        last = db.last_scanned_at(c)
         c.close()
-        self.status.config(text='总文件: %d | 总关键字: %d | DB: %s' % (fc, kc, db.db_path()))
+        tail = '最后扫描 %s' % last if last else '尚未扫描'
+        self.status.config(text='总文件: %d | 总关键字: %d | %s | DB: %s'
+                                % (fc, kc, tail, db.db_path()))
 
     def add_path(self):
         if self._busy_guard():
@@ -252,8 +256,7 @@ class MediaPage(PageBase):
     def _scan_worker(self, root, custom, kinds, cancel):
         c = None
         try:
-            files, _ = scanner.scan(root, kinds, progress_cb=self._prog,
-                                    cancel_cb=cancel.is_set)
+            files, _ = scanner.scan(root, kinds, progress_cb=self._prog, cancel=cancel)
             if cancel.is_set():
                 self.app.post(self.tag, 'scan_done', (root, 0, True))
                 return
@@ -425,7 +428,8 @@ class MediaPage(PageBase):
                 child = self.tree.insert(parent, 'end',
                                          text=os.path.basename(fp),
                                          values=('', cn or rp, ext,
-                                                 self._human_size(size), fp))
+                                                 human_size(size) if size is not None else '',
+                                                 fp))
                 self.path_map[child] = fp
         self._update_action_buttons()
 
@@ -453,7 +457,7 @@ class MediaPage(PageBase):
             return False
         if name != name.rstrip(' .'):
             return False
-        return not re.match(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$', name, re.I)
+        return not is_reserved_name(name)
 
     @staticmethod
     def _is_root(path):
@@ -463,7 +467,7 @@ class MediaPage(PageBase):
     @staticmethod
     def _is_system_dir(path):
         parts = [p for p in path.replace('/', '\\').split('\\') if p]
-        return any(p.lower() in scanner.SKIP_DIRS for p in parts)
+        return any(p.lower() in SKIP_DIRS for p in parts)
 
     def rename_files(self):
         if self._busy_guard():
@@ -512,13 +516,18 @@ class MediaPage(PageBase):
         renamed = skipped = failed = 0
         records = []
         abort = None
+        committed = False
+        total = len(todo)
         try:
-            for fp, target, word in todo:
+            self.root.config(cursor='watch')
+            self.root.update_idletasks()
+            for i, (fp, target, word) in enumerate(todo, 1):
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 if os.path.exists(long_path(target)):
                     skipped += 1
-                    records.append([stamp, '重命名文件', fp, target, word, '跳过', '目标已存在'])
-                    self.log_msg('跳过(目标已存在): ' + target)
+                    records.append([stamp, '重命名文件', fp, target, word, '跳过',
+                                    '同目录已有同名文件'])
+                    self.log_msg('跳过(同目录已有同名文件，可能几个文件的关键字相同): ' + target)
                     continue
                 ok, why = transfer(fp, target)
                 if not ok:
@@ -526,30 +535,49 @@ class MediaPage(PageBase):
                     records.append([stamp, '重命名文件', fp, target, word, '失败', why])
                     self.log_msg('重命名失败: %s (%s)' % (fp, why))
                     continue
-                try:
-                    updated = db.rename_file_to_keyword(c, fp, target, word)
-                except Exception as e:
-                    failed += 1
-                    records.append([stamp, '重命名文件', fp, target, word, '失败',
-                                    '磁盘已改名，库更新失败：%s' % e])
-                    self.log_msg('改名成功但库更新失败: %s (%s)' % (fp, e))
-                    continue
                 renamed += 1
-                records.append([stamp, '重命名文件', fp, target, word, '成功',
-                                '' if updated else '库中未找到该文件'])
+                rec = [stamp, '重命名文件', fp, target, word, '成功', '']
+                records.append(rec)
+                # 整批只提交一次；孤儿关键字也在整批结束时清一次（R-56 / R-79）
+                if not db.rename_file_to_keyword(c, fp, target, word,
+                                                 commit=False, cleanup=False):
+                    rec[6] = '库中未找到该文件'
+                if i % 50 == 0:
+                    self.status.config(text='重命名文件 %d/%d…' % (i, total))
+                    self.root.update_idletasks()
+            db.cleanup_orphan_keywords(c)
+            c.commit()
+            committed = True
         except Exception as e:
             abort = e
+            try:
+                c.rollback()
+            except Exception:
+                pass
             self.log_msg('[!] 重命名中断：%s' % e)
         finally:
             c.close()
+            try:
+                self.root.config(cursor='')
+            except Exception:
+                pass
+        if not committed:
+            # 磁盘上的名字已经改了，索引却没提交：台账里标明，并提示重新扫描
+            for rec in records:
+                if rec[5] == '成功':
+                    rec[6] = '磁盘已改名，库未更新'
         ledger = self._write_ledger('重命名文件', records)
         self.log_msg('文件重命名完成: 成功 %d, 跳过 %d, 失败 %d, 多关键字跳过 %d%s' % (
             renamed, skipped, failed, ambiguous,
             ('，台账: %s' % ledger) if ledger else ''))
         self._reload_view()
         if abort is not None:
-            messagebox.showwarning('重命名中断', '已中断：%s\n已完成 %d 条，明细见台账%s'
-                                   % (abort, renamed, ('：' + ledger) if ledger else ''))
+            note = '已中断：%s\n' % abort
+            if renamed:
+                note += ('磁盘上已改名 %d 条，索引未更新；'
+                         '请右键该路径「更新关键字(重扫描)」。\n' % renamed)
+            note += '明细见台账%s' % (('：' + ledger) if ledger else '')
+            messagebox.showwarning('重命名中断', note)
 
     def rename_folders(self):
         if self._busy_guard():
@@ -610,13 +638,27 @@ class MediaPage(PageBase):
         renamed = failed = 0
         records = []
         abort = None
+        total = len(todo)
         try:
-            for d, target in sorted(todo, key=lambda x: x[0].count(os.sep), reverse=True):
+            self.root.config(cursor='watch')
+            self.root.update_idletasks()
+            for i, (d, target) in enumerate(
+                    sorted(todo, key=lambda x: x[0].count(os.sep), reverse=True), 1):
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                if i % 10 == 0:
+                    self.status.config(text='重命名文件夹 %d/%d…' % (i, total))
+                    self.root.update_idletasks()
                 if os.path.exists(long_path(target)):
                     skipped += 1
                     records.append([stamp, '重命名文件夹', d, target, '', '跳过', '目标已存在'])
                     self.log_msg('跳过(目标已存在): ' + target)
+                    continue
+                # 新名字撞上另一个已索引根时，改完索引根会更新失败、文件和根对不上（R-77）
+                if hits_indexed_root(target, [i[2] for i in self.paths.values()]):
+                    skipped += 1
+                    records.append([stamp, '重命名文件夹', d, target, '', '跳过',
+                                    '新名字与已索引根重名'])
+                    self.log_msg('跳过(新名字与已索引根重名): ' + target)
                     continue
                 ok, why = transfer(d, target)
                 if not ok:
@@ -643,6 +685,10 @@ class MediaPage(PageBase):
             self.log_msg('[!] 文件夹重命名中断：%s' % e)
         finally:
             c.close()
+            try:
+                self.root.config(cursor='')
+            except Exception:
+                pass
         ledger = self._write_ledger('重命名文件夹', records)
         self.log_msg('文件夹重命名完成: 成功 %d, 跳过 %d, 失败 %d%s' % (
             renamed, skipped, failed, ('，台账: %s' % ledger) if ledger else ''))
@@ -706,16 +752,6 @@ class MediaPage(PageBase):
         finally:
             menu.grab_release()
 
-    @staticmethod
-    def _human_size(n):
-        if n is None:
-            return ''
-        v = float(n)
-        for u in ('B', 'KB', 'MB', 'GB', 'TB'):
-            if v < 1024 or u == 'TB':
-                return '%d B' % v if u == 'B' else '%.1f %s' % (v, u)
-            v /= 1024
-
     def _copy(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
@@ -731,6 +767,9 @@ class MediaPage(PageBase):
             if res is None:
                 return
             if res:
+                # 从库里删记录同样是写操作，任务运行期间不让做（R-68）
+                if self._busy_guard():
+                    return
                 c = db.conn()
                 ok = db.delete_file_by_path(c, path)
                 c.close()
@@ -783,6 +822,9 @@ class MediaPage(PageBase):
             menu.grab_release()
 
     def edit_keyword(self, word):
+        # 扫描 / 重建期间改关键字会抢数据库写锁，直接拦住（R-68）
+        if self._busy_guard():
+            return
         new = simpledialog.askstring('修改关键字', '输入新的关键字(重命名或合并):', initialvalue=word)
         if new is None:
             return
@@ -814,13 +856,16 @@ class MediaPage(PageBase):
         self.app.progress_start('重建关键字…')
         self.btn_stop.config(text='停止重建', state='normal')
         self.log_msg('开始后台重建关键字...')
+        worker = threading.Thread(target=self._apply_worker, args=(rule,), daemon=True)
         try:
-            threading.Thread(target=self._apply_worker, args=(rule,), daemon=True).start()
+            worker.start()
         except Exception as e:
             self._release_rule()
             self.app.progress_done()
             self.btn_stop.config(text='停止扫描', state='disabled')
             self.log_msg('无法启动重建线程: %s' % e)
+            return
+        self.rule_thread = worker
 
     def apply_rule(self):
         rule = self.rule_entry.get().strip()
@@ -848,13 +893,16 @@ class MediaPage(PageBase):
         self.app.progress_start('重建关键字…')
         self.btn_stop.config(text='停止重建', state='normal')
         self.log_msg('正在应用关键字规则: %r' % rule)
+        worker = threading.Thread(target=self._apply_worker, args=(rule,), daemon=True)
         try:
-            threading.Thread(target=self._apply_worker, args=(rule,), daemon=True).start()
+            worker.start()
         except Exception as e:
             self._release_rule()
             self.app.progress_done()
             self.btn_stop.config(text='停止扫描', state='disabled')
             messagebox.showerror('错误', '无法启动重建线程:\n%s' % e)
+            return
+        self.rule_thread = worker
 
     def _apply_worker(self, rule):
         c = None
@@ -911,6 +959,16 @@ class MediaPage(PageBase):
         except Exception:
             pass
 
+    def request_stop(self):
+        """关窗前让本页的扫描/重建停下来（R-66）。"""
+        if self.scan_cancel is not None:
+            self.scan_cancel.set()
+        self.rule_cancel.set()
+        for t in (self.scan_thread, self.rule_thread):
+            if t is not None and t.is_alive():
+                return t
+        return None
+
     def _busy_guard(self):
         """写盘类操作的统一闸门：有任务在跑时直接拦住。"""
         if self.app.busy:
@@ -922,8 +980,12 @@ class MediaPage(PageBase):
         """把本次明细写成 CSV（放在索引库同级目录），返回路径或 None。"""
         if not records:
             return None
-        path = os.path.join(os.path.dirname(db.db_path()),
-                            '%s台账_%s.csv' % (action, datetime.now().strftime('%Y%m%d_%H%M%S')))
+        base = os.path.join(os.path.dirname(db.db_path()),
+                            '%s台账_%s' % (action, datetime.now().strftime('%Y%m%d_%H%M%S')))
+        path, i = base + '.csv', 2
+        while os.path.exists(path):      # 同一秒内连做两次，不要覆盖上一份（R-94）
+            path = '%s_%d.csv' % (base, i)
+            i += 1
         try:
             with open(path, 'w', newline='', encoding='utf-8-sig') as f:
                 w = csv.writer(f)

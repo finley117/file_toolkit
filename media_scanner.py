@@ -1,5 +1,6 @@
 import os
-from collections import deque
+
+from util import scan_files
 
 PHOTO_EXTS = {'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'heic', 'heif', 'tif',
               'tiff', 'raw', 'cr2', 'nef', 'arw', 'dng', 'orf', 'rw2', 'srw'}
@@ -11,15 +12,6 @@ AUDIO_EXTS = {'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'wma', 'ape', 'opus', '
 
 TYPE_MAP = {'photo': PHOTO_EXTS, 'video': VIDEO_EXTS, 'audio': AUDIO_EXTS}
 
-SKIP_DIRS = {'$recycle.bin', '$recycler', 'recycled',
-             'system volume information',
-             'windows', 'program files', 'program files (x86)',
-             'programdata', 'recovery', 'boot', 'efi', 'perflogs',
-             'config.msi', '$winreagent', '$sysreset', 'windows.old',
-             'msocache', 'documents and settings'}
-
-_ATTR_REPARSE = 0x400
-
 DEFAULT_KINDS = {'video'}
 
 
@@ -30,39 +22,20 @@ def classify(ext):
     return None
 
 
-def scan(root, kinds=None, progress_cb=None, cancel_cb=None):
+def scan(root, kinds=None, progress_cb=None, cancel=None):
+    """扫描媒体文件，返回 (结果列表, 是否被取消)。
+
+    遍历、长路径、链接与系统目录的跳过都在 util.scan_files；这里只做类型过滤。
+    """
     kinds = set(kinds or DEFAULT_KINDS)
     results = []
-    queue = deque([os.path.normpath(root)])
-    count = 0
-    while queue:
-        if cancel_cb and cancel_cb():
-            return results, True
-        cur = queue.popleft()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if getattr(st, 'st_file_attributes', 0) & _ATTR_REPARSE:
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name.lower() not in SKIP_DIRS:
-                            queue.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        ext = os.path.splitext(entry.name)[1].lower().lstrip('.')
-                        kind = classify(ext)
-                        if kind is None or kind not in kinds:
-                            continue
-                        base = os.path.splitext(entry.name)[0]
-                        results.append((entry.path, base, ext, kind, st.st_size, st.st_mtime))
-                        count += 1
-                        if progress_cb and count % 200 == 0:
-                            progress_cb(entry.path, count)
-        except (PermissionError, OSError):
+    for path, name, _depth, st in scan_files(
+            root, cancel=cancel,
+            on_progress=(lambda n, cur: progress_cb(cur, n)) if progress_cb else None):
+        stem, dot_ext = os.path.splitext(name)
+        ext = dot_ext.lower().lstrip('.')
+        kind = classify(ext)
+        if kind is None or kind not in kinds:
             continue
-    if progress_cb:
-        progress_cb(root, count)
-    return results, False
+        results.append((path, stem, ext, kind, st.st_size, st.st_mtime))
+    return results, bool(cancel is not None and cancel.is_set())

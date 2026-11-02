@@ -19,18 +19,14 @@ try:
 except ImportError:
     xxhash = None
 
-from util import (has_attr, human_size, is_drive_root, long_path, norm_path,
-                  paths_overlap, transfer, unique_path)
+from util import (human_size, is_drive_root, long_path, norm_path,
+                  paths_overlap, scan_files, transfer, unique_path)
 
 
 APP = "File Toolkit"
-VER = "20261030"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
+VER = "20261101"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
 _CHUNK = 4 << 20
 BENCH_MB = 32
-_ATTR_HIDDEN = 0x2
-_ATTR_SYSTEM = 0x4
-_ATTR_REPARSE = 0x400
-_SKIP_EXT = (".lnk",)
 _TODO = "todo"
 SRC_BASE, SRC_EXTRA = "base", "extra"
 
@@ -67,8 +63,15 @@ def preflight(dst, sources, dst_label="目标目录", must_be_empty=False, need_
         elif paths_overlap(dst_abs, path):
             problems.append("「%s」与「%s」不能互相包含（一个是另一个的子目录）"
                             % (dst_label, label))
-    if must_be_empty and os.path.isdir(dst_abs) and os.listdir(dst_abs):
-        problems.append("%s必须为空：%s" % (dst_label, dst_abs))
+    if must_be_empty and os.path.isdir(dst_abs):
+        try:
+            has_content = bool(os.listdir(dst_abs))
+        except OSError as e:
+            # 读不了就没法确认是否为空：宁可拦住并说清楚，也别让异常闷掉（R-89）
+            problems.append("%s无法读取（%s），不能确认是否为空" % (dst_label, e))
+        else:
+            if has_content:
+                problems.append("%s必须为空：%s" % (dst_label, dst_abs))
     if need_bytes is not None:
         try:
             free = shutil.disk_usage(dst_abs).free
@@ -94,90 +97,26 @@ def digest_file(path, algo, stop=None):
     return h.hexdigest()
 
 
-def _skip_reason(entry, st, min_bytes, include_hidden):
-    if has_attr(st, _ATTR_REPARSE):
-        return "链接/联接点"
-    if not include_hidden and (has_attr(st, _ATTR_HIDDEN) or has_attr(st, _ATTR_SYSTEM)):
-        return "隐藏/系统"
-    if entry.name.lower().endswith(_SKIP_EXT):
-        return "快捷方式"
-    if st.st_size < min_bytes:
-        return "小于阈值"
-    return None
+def scan_rows(root, min_bytes, include_hidden, stop, src, on_progress=None,
+              recursive=True, on_skip=None):
+    """收集候选文件：查重清理（递归）与查重(关键字)（单层）共用。
 
+    遍历与目录级跳过在 util.scan_files；这里只把条目拼成业务行。
+    返回 (行列表, 跳过统计)。
+    """
+    rows, skipped = [], {}
 
-def scan_flat(root, min_bytes, include_hidden, stop, on_progress=None):
-    rows, skipped = [], defaultdict(int)
-    try:
-        with os.scandir(long_path(root)) as it:
-            entries = list(it)
-    except OSError:
-        return rows, {"目录无法访问": 1}
-    for entry in entries:
-        if stop.is_set():
-            break
-        try:
-            st = entry.stat(follow_symlinks=False)
-            if entry.is_dir(follow_symlinks=False):
-                continue
-            if not entry.is_file(follow_symlinks=False):
-                skipped["非普通文件"] += 1
-                continue
-            reason = _skip_reason(entry, st, min_bytes, include_hidden)
-            if reason:
-                skipped[reason] += 1
-                continue
-            rows.append({"path": entry.path, "size": st.st_size, "mtime": st.st_mtime,
-                         "hash": None, "src": SRC_BASE, "depth": 0})
-        except OSError:
-            skipped["读取失败"] += 1
-    if on_progress:
+    def progress(_found, _cur):
         on_progress(len(rows))
-    return rows, dict(skipped)
 
-
-def scan_tree(root, min_bytes, include_hidden, stop, src, on_progress):
-    rows, skipped = [], defaultdict(int)
-    stack = [(root, 0)]
-    while stack:
-        if stop.is_set():
-            break
-        cur, depth = stack.pop()
-        try:
-            with os.scandir(long_path(cur)) as it:
-                entries = list(it)
-        except OSError:
-            skipped["目录无法访问"] += 1
-            continue
-        for entry in entries:
-            if stop.is_set():
-                break
-            try:
-                st = entry.stat(follow_symlinks=False)
-                if has_attr(st, _ATTR_REPARSE):
-                    skipped["链接/联接点"] += 1
-                    continue
-                if not include_hidden and (has_attr(st, _ATTR_HIDDEN) or has_attr(st, _ATTR_SYSTEM)):
-                    skipped["隐藏/系统"] += 1
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append((entry.path, depth + 1))
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    skipped["非普通文件"] += 1
-                    continue
-                if entry.name.lower().endswith(_SKIP_EXT):
-                    skipped["快捷方式"] += 1
-                    continue
-                if st.st_size < min_bytes:
-                    skipped["小于阈值"] += 1
-                    continue
-                rows.append({"path": entry.path, "size": st.st_size, "mtime": st.st_mtime,
-                             "hash": None, "src": src, "depth": depth})
-            except OSError:
-                skipped["读取失败"] += 1
-        on_progress(len(rows))
-    return rows, dict(skipped)
+    for path, _name, depth, st in scan_files(
+            root, recursive=recursive, min_bytes=min_bytes,
+            skip_hidden=not include_hidden, cancel=stop, stats=skipped,
+            on_progress=progress if on_progress is not None else None,
+            on_skip=on_skip):
+        rows.append({"path": path, "size": st.st_size, "mtime": st.st_mtime,
+                     "hash": None, "src": src, "depth": depth})
+    return rows, skipped
 
 
 def hash_items(items, workers, stop, algo, on_progress):
@@ -270,9 +209,9 @@ def checker_plan(groups):
 
 
 def checker_space(plan):
-    need = sum(m["size"] for p in plan for m in p["moves"])
-    need += sum(p["kept"]["size"] for p in plan)
-    return need, sum(p["kept"]["size"] for p in plan)
+    moves = sum(m["size"] for p in plan for m in p["moves"])
+    kept = sum(p["kept"]["size"] for p in plan)
+    return moves + kept, kept
 
 
 def checker_execute(plan, dst, stop, on_progress, algo, only_extra):
@@ -397,7 +336,7 @@ def dedup_analyze(src, dst, quarantine, workers, min_bytes, keep, algo,
                   rule="", on_log=print, on_progress=None, cancel=None):
     src = os.path.abspath(src)
     stop = cancel or threading.Event()
-    rows, skipped = scan_flat(src, min_bytes, False, stop)
+    rows, skipped = scan_rows(src, min_bytes, False, stop, SRC_BASE, recursive=False)
     on_log(f"[i] 扫描 {src}")
     on_log(f"[i] 纳入 {len(rows)} 个文件，跳过 {sum(skipped.values())} 个 {skipped or ''}")
     if not rows:

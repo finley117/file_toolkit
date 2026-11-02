@@ -4,6 +4,7 @@
 本模块由 App._build() 在运行时导入，避免与 file_toolkit 形成循环依赖。
 """
 
+import csv
 import os
 import subprocess
 import threading
@@ -13,8 +14,9 @@ from datetime import datetime
 
 import config
 from common import (APP, SRC_BASE, SRC_EXTRA, checker_execute, checker_groups,
-                    checker_plan, checker_space, preflight, scan_tree)
+                    checker_plan, checker_space, preflight, scan_rows)
 from page_base import PageBase
+from util import norm_path
 from util import human_size, is_drive_root, long_path, paths_overlap
 
 
@@ -26,6 +28,7 @@ class CheckerPage(PageBase):
         self.groups = []
         self.n_base = self.n_extra = 0
         self.started = 0.0
+        self.worker = None          # 当前后台线程，关窗时用来等它收尾
         self._reset_sel()
         self._build_ui(parent)
         self._load_cfg()
@@ -40,8 +43,10 @@ class CheckerPage(PageBase):
         row1.pack(fill="x")
         ttk.Label(row1, text="基础目录", width=8).pack(side="left")
         self.var_dir = tk.StringVar()
-        ttk.Entry(row1, textvariable=self.var_dir).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row1, text="选择…", width=8, command=self._pick_base).pack(side="left")
+        self.ent_dir = ttk.Entry(row1, textvariable=self.var_dir, width=60)
+        self.ent_dir.pack(side="left", padx=8)
+        self.btn_pick_base = ttk.Button(row1, text="选择…", width=8, command=self._pick_base)
+        self.btn_pick_base.pack(side="left")
         self.btn_start = ttk.Button(row1, text="开始扫描", width=10, command=self._start)
         self.btn_start.pack(side="left", padx=(8, 0))
         self.btn_stop = ttk.Button(row1, text="停止", width=6, command=self._stop, state="disabled")
@@ -51,19 +56,25 @@ class CheckerPage(PageBase):
         row2.pack(fill="x", pady=(8, 0))
         ttk.Label(row2, text="额外目录", width=8).pack(side="left")
         self.var_extra = tk.StringVar()
-        ttk.Entry(row2, textvariable=self.var_extra).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row2, text="选择…", width=8, command=self._pick_extra).pack(side="left")
+        self.ent_extra = ttk.Entry(row2, textvariable=self.var_extra, width=60)
+        self.ent_extra.pack(side="left", padx=8)
+        self.btn_pick_extra = ttk.Button(row2, text="选择…", width=8, command=self._pick_extra)
+        self.btn_pick_extra.pack(side="left")
         self.var_only = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row2, text="仅比对额外目录（基础库内部重复不处理）",
-                        variable=self.var_only).pack(side="left", padx=(10, 0))
+        self.chk_only = ttk.Checkbutton(row2, text="仅比对额外目录（基础库内部重复不处理）",
+                                        variable=self.var_only)
+        self.chk_only.pack(side="left", padx=(10, 0))
 
         opts = ttk.Frame(wrap)
         opts.pack(fill="x", pady=(8, 0))
         ttk.Label(opts, text="最小(KB)").pack(side="left")
         self.var_min = tk.IntVar(value=1)
-        ttk.Spinbox(opts, from_=0, to=1024 * 1024, width=6, textvariable=self.var_min).pack(side="left", padx=6)
+        self.sp_min = ttk.Spinbox(opts, from_=0, to=1024 * 1024, width=6,
+                                  textvariable=self.var_min)
+        self.sp_min.pack(side="left", padx=6)
         self.var_hidden = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="包含隐藏/系统", variable=self.var_hidden).pack(side="left", padx=(8, 0))
+        self.chk_hidden = ttk.Checkbutton(opts, text="包含隐藏/系统", variable=self.var_hidden)
+        self.chk_hidden.pack(side="left", padx=(8, 0))
 
         table = ttk.Frame(wrap)
         table.pack(fill="both", expand=True, pady=(8, 0))
@@ -89,7 +100,7 @@ class CheckerPage(PageBase):
         bottom.pack(fill="x", pady=(8, 0))
         ttk.Label(bottom, text="待移除目录").pack(side="left")
         self.var_out = tk.StringVar()
-        ttk.Entry(bottom, textvariable=self.var_out).pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Entry(bottom, textvariable=self.var_out, width=60).pack(side="left", padx=8)
         ttk.Button(bottom, text="选择…", width=8, command=self._pick_out).pack(side="left")
         self.btn_all = ttk.Button(bottom, text="全选", width=6,
                                   command=lambda: self._set_all(True))
@@ -142,12 +153,23 @@ class CheckerPage(PageBase):
                 pass
         if not flag:
             self.btn_remove.config(state="disabled")
+        # 任务运行期间锁住参数栏：结果回来时读到的就一定是扫描开始时那组（R-65）
+        pstate = "normal" if flag else "disabled"
+        for w in (self.ent_dir, self.ent_extra, self.btn_pick_base, self.btn_pick_extra,
+                  self.sp_min, self.chk_hidden, self.chk_only):
+            try:
+                w.config(state=pstate)
+            except Exception:
+                pass
+
+    def request_stop(self):
+        """关窗前让本页的扫描/移除停下来（R-66）。"""
+        self.app.stop.set()
+        return self.worker
 
     def _load_cfg(self):
+        # 目录框不记忆：每次启动都是空的，避免上次的路径悄悄留着
         cfg = self.app.cfg
-        self.var_dir.set(str(config.get_value(cfg, "checker.base", "")))
-        self.var_extra.set(str(config.get_value(cfg, "checker.extra", "")))
-        self.var_out.set(str(config.get_value(cfg, "checker.out", "")))
         try:
             self.var_min.set(int(config.get_value(cfg, "checker.min_kb", 1)))
         except (TypeError, ValueError):
@@ -157,9 +179,6 @@ class CheckerPage(PageBase):
 
     def save_cfg(self):
         cfg = self.app.cfg
-        config.set_value(cfg, "checker.base", self.var_dir.get().strip())
-        config.set_value(cfg, "checker.extra", self.var_extra.get().strip())
-        config.set_value(cfg, "checker.out", self.var_out.get().strip())
         try:
             config.set_value(cfg, "checker.min_kb", int(self.var_min.get()))
         except (TypeError, ValueError):
@@ -184,7 +203,7 @@ class CheckerPage(PageBase):
         """比较用：目录统一成绝对小写路径，"最小(KB)"没填好时记成 None。"""
         def norm(s):
             s = (s or "").strip()
-            return os.path.normcase(os.path.abspath(s)) if s else ""
+            return norm_path(s) if s else ""
         return (norm(p["base"]), norm(p["extra"]), p["min"], p["hidden"], p["only"])
 
     def _refresh_remove_btn(self):
@@ -258,16 +277,41 @@ class CheckerPage(PageBase):
                      algo, workers))
 
         def work():
+            skip_file = skip_writer = None
+            skip_csv = None
             try:
+                # 跳过明细单独落一份 CSV：界面只显示汇总数，具体是哪些文件要能自己核对
+                try:
+                    skip_csv = os.path.join(
+                        os.path.dirname(config.config_path()),
+                        "跳过明细_%s.csv" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+                    skip_file = open(skip_csv, "w", newline="", encoding="utf-8-sig")
+                    skip_writer = csv.writer(skip_file)
+                    skip_writer.writerow(["来源", "原因", "路径"])
+                except OSError:
+                    skip_file = skip_writer = None
+                    skip_csv = None
+
+                def skip_hook(tag):
+                    if skip_writer is None:
+                        return None
+
+                    def hook(path, reason):
+                        skip_writer.writerow([tag, reason, path])
+
+                    return hook
+
                 base_abs = os.path.abspath(base)
-                rows, skipped = scan_tree(base_abs, min_bytes, hidden, stop, SRC_BASE,
-                                          lambda n: post(self.tag, "scan", ("基础", n)))
+                rows, skipped = scan_rows(base_abs, min_bytes, hidden, stop, SRC_BASE,
+                                          lambda n: post(self.tag, "scan", ("基础", n)),
+                                          on_skip=skip_hook("基础"))
                 n_base = len(rows)
                 n_extra = 0
                 if extra and not stop.is_set():
-                    more, sk2 = scan_tree(os.path.abspath(extra), min_bytes, hidden, stop,
+                    more, sk2 = scan_rows(os.path.abspath(extra), min_bytes, hidden, stop,
                                           SRC_EXTRA,
-                                          lambda n: post(self.tag, "scan", ("额外", n_base + n)))
+                                          lambda n: post(self.tag, "scan", ("额外", n_base + n)),
+                                          on_skip=skip_hook("额外"))
                     n_extra = len(more)
                     rows += more
                     for k, v in sk2.items():
@@ -281,17 +325,26 @@ class CheckerPage(PageBase):
                                             stat=stat)
                     skipped.update(stat)
                 post(self.tag, "done",
-                     (groups, skipped, only_extra, bool(extra), n_base, n_extra))
+                     (groups, skipped, only_extra, bool(extra), n_base, n_extra, skip_csv))
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
+            finally:
+                if skip_file is not None:
+                    try:
+                        skip_file.close()
+                    except OSError:
+                        pass
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动扫描线程：%s" % e)
             self.app.mb.showerror(APP, "无法启动扫描线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _stop(self):
         if self.app.busy:
@@ -300,8 +353,7 @@ class CheckerPage(PageBase):
             self.btn_stop.config(state="disabled")
 
     def _log(self, msg):
-        self.log.insert("end", str(msg) + "\n")
-        self.log.see("end")
+        self.append_log(self.log, msg)
 
     def handle(self, kind, payload):
         if kind == "scan":
@@ -323,7 +375,8 @@ class CheckerPage(PageBase):
             self.app.mb.showerror(APP, payload)
             self.app.set_status("出错：" + payload.splitlines()[-1])
 
-    def _render(self, groups, skipped, only_extra, has_extra, n_base, n_extra):
+    def _render(self, groups, skipped, only_extra, has_extra, n_base, n_extra,
+                skip_csv=None):
         self.app.release()
         self.n_base = n_base
         self.n_extra = n_extra
@@ -363,6 +416,8 @@ class CheckerPage(PageBase):
                   % (stopped, self.n_base, self.n_extra, len(groups), human_size(waste), used))
         if skip_txt:
             self._log("[i] 跳过明细：" + skip_txt)
+        if skip_csv:
+            self._log("[i] 逐个文件清单（可核对）：%s" % skip_csv)
         if not self.var_out.get().strip():
             self.var_out.set(self._default_out(self.var_dir.get().strip() or "."))
         self._stats_text = (f"重复 {len(groups)} 组 / 待移除可回收 {human_size(waste)}"
@@ -543,13 +598,16 @@ class CheckerPage(PageBase):
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动移除线程：%s" % e)
             self.app.mb.showerror(APP, "无法启动移除线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _removed(self, r):
         self.app.release()

@@ -39,6 +39,16 @@ def changelog_has(ver):
         return ("## v%s" % ver) in f.read()
 
 
+def find_heic(dist):
+    """产物里与 HEIC 相关的文件；空列表表示没带上 HEIC 支持。"""
+    hits = []
+    for cur, _dirs, files in os.walk(os.path.join(dist, "_internal")):
+        for name in files:
+            if "heif" in name.lower():
+                hits.append(os.path.join(cur, name))
+    return hits
+
+
 def run(cmd):
     print("  $ " + " ".join(cmd))
     if subprocess.call(cmd, cwd=ROOT) != 0:
@@ -100,7 +110,7 @@ def main():
 
     ver = read_version()
     if not ver:
-        raise SystemExit("读不到 file_toolkit.py 里的 VER")
+        raise SystemExit("读不到 common.py 里的 VER")
     if not changelog_has(ver):
         raise SystemExit("CHANGELOG.md 里没有 v%s 小节，先补记录再打包" % ver)
     print("版本：v%s" % ver)
@@ -116,6 +126,14 @@ def main():
         shutil.rmtree(os.path.join(DIST, "_internal"), ignore_errors=True)
         shutil.copytree(out, DIST, dirs_exist_ok=True)
         shutil.rmtree(STAGE, ignore_errors=True)
+
+        # HEIC 是照片页的必需能力，缺了不报错、只是静默降级，所以在这里拦一道
+        heic = find_heic(DIST)
+        if not heic:
+            raise SystemExit("产物里没有 HEIC 支持（pillow_heif / libheif）："
+                             "检查打包参数，必要时加 --collect-all pillow_heif")
+        print("      HEIC 支持已就位：%s"
+              % "、".join(sorted(os.path.basename(p) for p in heic)))
 
         if args.onefile:
             print("[2/3] 打包 onefile")

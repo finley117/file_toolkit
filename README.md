@@ -36,6 +36,9 @@ xxh3-128 / MD5 / SHA-1 / BLAKE2b / SHA-256 等算法。副本不删除，移动�
 
 > **定位**：这是"辅助重复性工作"的本地小工具，不是全自动流水线。每个页签只负责一件事，
 > 做到能完成它的那份工作即可，不追求功能齐全；需要判断、需要一次性处理的部分交回给人。
+>
+> **页签口径**：这里说的“四个页签”只指四个业务页签（查重清理 / 查重(关键字) / 媒体索引 / 照片重命名）；
+> 「垃圾清理」「设置」是工具页，不计入其中。
 
 ### 1. 查重清理
 
@@ -151,22 +154,24 @@ dist\
 
 ```
 file_toolkit.py        # 入口：共用工具条、页签容器、任务互斥、配置读写
-page_base.py           # 四个页签的共同基类（共享初始化、配置读写、运行锁默认实现）
+page_base.py           # 各页签的共同基类（共享初始化、配置读写、停止入口与日志截断）
 common.py              # 业务内核：扫描、哈希、分组、关键字提取、执行、前置检查
-util.py                # 通用工具：路径判断、长路径前缀、移动/复制、大小格式化
+util.py                # 通用工具：目录遍历、路径判断、长路径前缀、移动/复制、大小格式化
 checker_page.py        # 查重清理页界面
 dedup_page.py          # 查重(关键字)页界面
 media_page.py          # 媒体索引页
 media_db.py            # 媒体库 SQLite 层
-media_scanner.py       # 媒体遍历与类型分类
+media_scanner.py       # 媒体类型分类（遍历由 util 统一提供）
 media_query.py         # CSV 导出
 photo_page.py          # 照片重命名页
-settings_page.py        # 设置页（哈希算法 / 线程数量）
+cleanup_page.py        # 垃圾清理页（扫描空文件夹与小文件，移动到回收目录）
+empty_dirs.py          # 空文件夹与小文件的扫描、移动（连锁、跳过隐藏/系统目录）
+settings_page.py       # 设置页（哈希算法 / 线程数量 / ffprobe）
 photo_rename.py        # 模板校验、命名生成、计划与执行
 photo_media.py         # EXIF / HEIC / 视频元数据提取
 config.py              # config.json 读写（四个页签的配置都存这里）
 build.py               # 一键打包（读版本号、校验 CHANGELOG、保护 dist 里的运行数据）
-run_tests.py           # 回归测试（不启动界面，40 项核心逻辑检查）
+run_tests.py           # 回归测试（不启动界面，全绿才打包）
 ```
 
 ## 文档

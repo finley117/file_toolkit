@@ -17,6 +17,8 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
+from util import long_path
+
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".heic", ".heif", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".m4v", ".ts", ".mts", ".m2ts"}
 # 能从容器/EXIF 取日期的格式（gif/bmp 没有 EXIF）
@@ -28,7 +30,8 @@ DATE_BASIS_CTIME = "创建日期"
 DATE_BASES = [DATE_BASIS_SHOOT, DATE_BASIS_MTIME, DATE_BASIS_CTIME]
 # 备选基准（仅当主基准是“拍摄日期”且取不到 EXIF 时生效）
 ALTERNATE_KEEP = "保留原文件名"
-ALTERNATE_DATES = [DATE_BASIS_MTIME, DATE_BASIS_CTIME, ALTERNATE_KEEP]
+ALTERNATE_EARLIEST = "两者取较早"       # 修改日期与创建日期里取较早的那个
+ALTERNATE_DATES = [DATE_BASIS_MTIME, DATE_BASIS_CTIME, ALTERNATE_EARLIEST, ALTERNATE_KEEP]
 
 _VIDEO_BACKEND = None  # None=未探测；"ffprobe"/"py"
 _VIDEO_LOCK = Lock()
@@ -243,7 +246,7 @@ def _meta_from_exifread(path):
         meta["Warning"] = "未安装 exifread"
         return meta
     try:
-        with open(path, "rb") as f:
+        with open(long_path(path), "rb") as f:
             tags = exifread.process_file(f, details=False)
     except Exception:
         meta["Warning"] = "EXIF 读取失败"
@@ -294,7 +297,7 @@ def _meta_from_png(path):
     """手写解析 PNG chunk，取 eXIf 块内的 TIFF，交给 piexif 解析。"""
     meta = empty_meta()
     try:
-        with open(path, "rb") as f:
+        with open(long_path(path), "rb") as f:
             if f.read(8) != b"\x89PNG\r\n\x1a\n":
                 meta["Warning"] = "非 PNG"
                 return meta
@@ -408,8 +411,9 @@ def _meta_from_heic(path):
         meta["Warning"] = "未安装 pillow-heif"
         return meta
     try:
-        heif = pillow_heif.read_heif(path, decode_image=False) if hasattr(pillow_heif, "read_heif") \
-            else pillow_heif.open_heif(path, convert_hdr_to_8bit=False)
+        hp = long_path(path)
+        heif = pillow_heif.read_heif(hp, decode_image=False) if hasattr(pillow_heif, "read_heif") \
+            else pillow_heif.open_heif(hp, convert_hdr_to_8bit=False)
     except Exception:
         meta["Warning"] = "HEIC 读取失败"
         return meta
@@ -510,8 +514,8 @@ def _meta_from_mp4(path):
     """纯 Python 解析 MP4/MOV 的 moov/mvhd，取 creation_time。"""
     meta = empty_meta()
     try:
-        with open(path, "rb") as f:
-            date = _scan_boxes_for_mvhd(f, 0, os.path.getsize(path))
+        with open(long_path(path), "rb") as f:
+            date = _scan_boxes_for_mvhd(f, 0, os.path.getsize(long_path(path)))
     except OSError:
         meta["Warning"] = "视频读取失败"
         return meta
@@ -578,13 +582,23 @@ def _read_mvhd(f, body, box_end):
 
 # ------------------------------------------------------------------ 入口
 
+# 这些告警是“这次没读到”，文件本身可能没问题（被占用、盘刚好忙）——不要缓存（R-92）
+_TRANSIENT_WARNINGS = ("读取失败", "读取异常")
+
+
+def _transient_failure(meta):
+    warn = meta.get("Warning") or ""
+    return any(w in warn for w in _TRANSIENT_WARNINGS)
+
+
 def read_meta(path):
     """按扩展名分派，返回 MediaMeta。永不抛异常。结果带 LRU 缓存。
 
     缓存键带上 mtime_ns + size：同名文件被替换后不会继续返回旧元数据。
+    读取失败类的结果不写缓存：文件被临时占用时，重跑分析应该能重新读一次。
     """
     try:
-        st = os.stat(path)
+        st = os.stat(long_path(path))
         key = (os.path.normcase(path), st.st_mtime_ns, st.st_size)
     except OSError:
         key = (os.path.normcase(path), None, None)
@@ -592,7 +606,8 @@ def read_meta(path):
     if cached is not None:
         return cached
     meta = _read_meta_uncached(path)
-    _META_CACHE.put(key, meta)
+    if not _transient_failure(meta):
+        _META_CACHE.put(key, meta)
     return meta
 
 
@@ -668,7 +683,7 @@ def file_mtime(path):
     """文件修改时间（本地时间）。"""
     import datetime
     try:
-        return datetime.datetime.fromtimestamp(os.path.getmtime(path)).replace(microsecond=0)
+        return datetime.datetime.fromtimestamp(os.path.getmtime(long_path(path))).replace(microsecond=0)
     except (OSError, OverflowError, ValueError):
         return None
 
@@ -681,7 +696,7 @@ def file_ctime(path):
     """
     import datetime
     try:
-        st = os.stat(path)
+        st = os.stat(long_path(path))
         stamp = getattr(st, "st_birthtime", None) or st.st_ctime
         return datetime.datetime.fromtimestamp(stamp).replace(microsecond=0)
     except (OSError, OverflowError, ValueError):
@@ -693,7 +708,7 @@ def resolve_date(path, meta, basis, alternate):
 
     返回 (datetime|None, 说明)。
     basis: 拍摄日期 / 修改日期 / 创建日期
-    alternate: 保留原文件名 / 修改日期 / 创建日期（仅拍摄日期取不到时生效）
+    alternate: 保留原文件名 / 修改日期 / 创建日期 / 两者取较早（仅拍摄日期取不到时生效）
     """
     if basis == DATE_BASIS_MTIME:
         dt = file_mtime(path)
@@ -713,6 +728,11 @@ def resolve_date(path, meta, basis, alternate):
     if alternate == DATE_BASIS_CTIME:
         dt = file_ctime(path)
         return dt, "" if dt else "无 EXIF 且无法读取创建时间"
+    if alternate == ALTERNATE_EARLIEST:
+        stamps = [d for d in (file_mtime(path), file_ctime(path)) if d is not None]
+        if not stamps:
+            return None, "无 EXIF，且修改/创建时间都读不到"
+        return min(stamps), ""
     return None, "无 EXIF（备选为保留原名）"
 
 

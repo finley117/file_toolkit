@@ -17,6 +17,7 @@ from dedup_page import DedupPage
 from media_page import MediaPage
 from photo_page import PhotoPage
 from settings_page import SettingsPage
+from cleanup_page import CleanupPage
 
 
 class App:
@@ -33,6 +34,7 @@ class App:
         self.stop = threading.Event()
         self.busy = False
         self.owner = None
+        self._closing = False
         self.cfg = config.load()
         self._build()
         self._load_cfg()
@@ -88,10 +90,40 @@ class App:
         return ok
 
     def _on_close(self):
+        """关窗：有任务在跑时先确认，让后台线程收尾再退出（R-66）。"""
+        if self._closing:
+            return
+        if self.busy:
+            self._closing = True
+            try:
+                go = self.mb.askyesno(
+                    APP, "任务正在运行，退出会中断当前批次。\n\n"
+                         "已完成的文件不会回滚；正在搬运的那一个可能不完整。\n\n"
+                         "确定退出？", icon="warning")
+            except Exception:
+                go = True
+            if not go:
+                self._closing = False
+                return
+            worker = None
+            if self.owner is not None:
+                try:
+                    worker = self.owner.request_stop()
+                except Exception:
+                    worker = None
+            if worker is not None and worker.is_alive():
+                try:
+                    worker.join(2.0)      # 最多等 2 秒，让手上那个文件收尾
+                except RuntimeError:
+                    pass
+        self._closing = True
         try:
             self._save_cfg()
         finally:
-            self.root.destroy()
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
     def _pick_ffprobe(self):
         path = self.fd.askopenfilename(title="选择 ffprobe.exe",
@@ -139,7 +171,8 @@ class App:
         self.pb = ttk.Progressbar(bottom, mode="determinate", maximum=100)
         self.pb.pack(fill="x", pady=(10, 4))
         self.lbl = ttk.Label(bottom, text=f"File Toolkit v{VER}　|　"
-                                          f"查重清理 · 查重(关键字) · 媒体索引 · 照片重命名 · 设置　|　任一处任务运行时其他页签暂停")
+                                          f"查重清理 · 查重(关键字) · 媒体索引 · 照片重命名 · 垃圾清理 · 设置"
+                                          f"　|　任一处任务运行时其他页签暂停")
         self.lbl.pack(fill="x")
 
         self.nb = ttk.Notebook(outer)
@@ -150,13 +183,15 @@ class App:
         self.med_holder = ttk.Frame(self.nb)
         self.med_failed = False
         self.photo = PhotoPage(self.nb, self)
+        self.clean = CleanupPage(self.nb, self)
         self.set = SettingsPage(self.nb, self)
         self.nb.add(self.chk.frame, text="  查重清理  ")
         self.nb.add(self.ded.frame, text="  查重(关键字)  ")
         self.nb.add(self.med_holder, text="  媒体索引  ")
         self.nb.add(self.photo.frame, text="  照片重命名  ")
+        self.nb.add(self.clean.frame, text="  垃圾清理  ")
         self.nb.add(self.set.frame, text="  设置  ")
-        self.pages = {"chk": self.chk, "ded": self.ded,
+        self.pages = {"chk": self.chk, "ded": self.ded, "clean": self.clean,
                       "set": self.set, "photo": self.photo}
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -206,7 +241,10 @@ class App:
         except queue.Empty:
             pass
         finally:
-            self.root.after(100, self._poll)
+            try:
+                self.root.after(100, self._poll)
+            except self.tk.TclError:
+                pass
 
     def acquire(self, page):
         if self.busy:

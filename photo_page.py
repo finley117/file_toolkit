@@ -5,6 +5,7 @@
 """
 
 import os
+import subprocess
 import threading
 import tkinter as tk
 import traceback
@@ -43,6 +44,7 @@ class PhotoPage(PageBase):
         self._render_token = 0      # 表格分批插入的令牌：新一次刷新会作废旧批次
         self._alt_before_basis = None   # 切到非拍摄日期前用户选的备选值
         self.cancel = threading.Event()
+        self.worker = None           # 当前后台线程，关窗时用来等它收尾
         self.excluded = set()        # 被用户手动移除的原文件名（全路径）
         self.show_only_ok = tk.BooleanVar(value=False)
         self._build_ui(parent)
@@ -57,8 +59,8 @@ class PhotoPage(PageBase):
         row1 = ttk.Frame(wrap)
         row1.pack(fill="x")
         ttk.Label(row1, text="源目录", width=8).pack(side="left")
-        self.var_src = tk.StringVar(value=config.get_value(self.cfg, "photo.source_dir", ""))
-        ttk.Entry(row1, textvariable=self.var_src).pack(side="left", fill="x", expand=True, padx=8)
+        self.var_src = tk.StringVar()      # 目录不记忆，每次启动为空
+        ttk.Entry(row1, textvariable=self.var_src, width=60).pack(side="left", padx=8)
         ttk.Button(row1, text="选择…", width=8, command=self._pick_src).pack(side="left")
         self.var_sub = tk.BooleanVar(value=_as_bool(
             config.get_value(self.cfg, "photo.include_subdir", True), True))
@@ -69,8 +71,8 @@ class PhotoPage(PageBase):
         row2.pack(fill="x", pady=(8, 0))
         ttk.Label(row2, text="模板", width=8).pack(side="left")
         self.var_tpl = tk.StringVar(value=config.get_value(self.cfg, "photo.template", "{type}_{date}_{time}"))
-        self.entry_tpl = ttk.Entry(row2, textvariable=self.var_tpl)
-        self.entry_tpl.pack(side="left", fill="x", expand=True, padx=8)
+        self.entry_tpl = ttk.Entry(row2, textvariable=self.var_tpl, width=60)
+        self.entry_tpl.pack(side="left", padx=8)
         self.entry_tpl.bind("<FocusOut>", self._on_template_leave)
         ttk.Button(row2, text="变量说明", width=10, command=self._show_vars).pack(side="left")
         self.lbl_tpl = ttk.Label(wrap, text="", foreground="#5F5E5A")
@@ -136,6 +138,7 @@ class PhotoPage(PageBase):
         self.tree.tag_configure("skip", foreground="#A32D2D")
         self.tree.tag_configure("even", background="#FFFFFF")
         self.tree.tag_configure("odd", background="#F5F7FA")
+        self.tree.bind("<Button-3>", self._on_row_menu)
 
         self.log = tk.Text(wrap, height=8, wrap="word", font=("Consolas", 9))
         self.log.pack(fill="x", pady=(8, 0))
@@ -143,8 +146,7 @@ class PhotoPage(PageBase):
     # ---------------------------------------------------------------- 小工具
 
     def _log(self, msg):
-        self.log.insert("end", str(msg) + "\n")
-        self.log.see("end")
+        self.append_log(self.log, msg)
 
     def _pick_src(self):
         d = filedialog.askdirectory()
@@ -177,7 +179,6 @@ class PhotoPage(PageBase):
         messagebox.showinfo("模板变量", "\n".join(lines))
 
     def _save_cfg(self):
-        config.set_value(self.cfg, "photo.source_dir", self.var_src.get())
         config.set_value(self.cfg, "photo.template", self.var_tpl.get())
         config.set_value(self.cfg, "photo.include_subdir", bool(self.var_sub.get()))
         config.set_value(self.cfg, "photo.date_basis", self.var_basis.get())
@@ -217,6 +218,11 @@ class PhotoPage(PageBase):
                 self.btn_stop.config(state="disabled")
             except tk.TclError:
                 pass
+
+    def request_stop(self):
+        """关窗前让本页的分析/执行停下来（R-66）。"""
+        self.cancel.set()
+        return self.worker
 
     def handle(self, kind, payload=None):
         if kind == "log":
@@ -301,13 +307,16 @@ class PhotoPage(PageBase):
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动分析线程：%s" % e)
             messagebox.showerror("错误", "无法启动分析线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _on_done(self, result):
         self.app.release()
@@ -370,6 +379,90 @@ class PhotoPage(PageBase):
                 r["拍摄日期"], r["相机"], r["状态"], r["原因"]))
         if end < len(rows):
             self.frame.after(1, lambda: self._insert_rows(rows, end, token))
+
+    # ---------------------------------------------------------------- 右键
+
+    @staticmethod
+    def _fmt_dt(dt):
+        return dt.strftime("%Y-%m-%d %H:%M") if dt else "读不到"
+
+    def _row_at(self, iid):
+        """按表格行找到对应的计划行（用目录 + 原文件名做键）。"""
+        vals = self.tree.item(iid)["values"]
+        if not vals:
+            return None
+        folder, name = str(vals[1]), str(vals[2])
+        for r in self.result["rows"]:
+            if r["所在目录"] == folder and r["原文件名"] == name:
+                return r
+        return None
+
+    def _taken_except(self, row):
+        """除本行外，当前计划里已占用的名字（现名 + 已分配的新名）。"""
+        taken = set()
+        for r in self.result["rows"]:
+            taken.add(r["原文件名"].lower())
+            if r is not row and r.get("新文件名"):
+                taken.add(os.path.basename(r["新文件名"]).lower())
+        return taken
+
+    def _on_row_menu(self, ev):
+        if not self.result or self.stopped or self.applied:
+            return
+        iid = self.tree.identify_row(ev.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        row = self._row_at(iid)
+        if row is None:
+            return
+        full = os.path.join(row["所在目录"], row["原文件名"])
+        mtime = photo_media.file_mtime(full)
+        ctime = photo_media.file_ctime(full)
+        menu = tk.Menu(self.frame, tearoff=0)
+        menu.add_command(label="打开所在文件夹", command=lambda: self._reveal(full))
+        menu.add_separator()
+        menu.add_command(label="用创建日期（%s）" % self._fmt_dt(ctime),
+                         command=lambda: self._apply_override(iid, row, ctime, "创建日期"),
+                         state="normal" if ctime else "disabled")
+        menu.add_command(label="用修改日期（%s）" % self._fmt_dt(mtime),
+                         command=lambda: self._apply_override(iid, row, mtime, "修改日期"),
+                         state="normal" if mtime else "disabled")
+        menu.add_command(label="保持原名（不改名）",
+                         command=lambda: self._apply_override(iid, row, None, "保持原名", True))
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
+
+    def _reveal(self, path):
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        except OSError as e:
+            messagebox.showwarning("打开失败", "无法打开所在文件夹：\n%s" % e)
+
+    def _apply_override(self, iid, row, dt, label, keep=False):
+        """只改这一行的日期来源，立刻重算名字；重新分析会丢掉这些手动指定。"""
+        if dt is None and not keep:
+            messagebox.showinfo("提示", "这个文件取不到%s" % label)
+            return
+        photo_rename.replan_row(row, self.var_tpl.get(), dt,
+                                self._taken_except(row), keep_original=keep)
+        self.tree.item(iid, values=(
+            row["序号"], row["所在目录"], row["原文件名"], row["新文件名"] or "-",
+            row["拍摄日期"], row["相机"], row["状态"], row["原因"]),
+            tags=() if row["状态"] == "ok" else ("skip",))
+        ok_n = sum(1 for r in self._visible_rows() if r["状态"] == "ok")
+        self.btn_apply.config(state="normal" if ok_n and not self.stopped
+                              and not self.applied else "disabled")
+        plan = self.result.get("plan")
+        if plan:                      # 让盘上的报表和界面保持一致
+            try:
+                photo_rename.write_plan_csv(self.result["rows"], plan)
+            except OSError as e:
+                self._log("[!] 计划报表更新失败：%s" % e)
+        self._log("[i] 手动指定「%s」：%s → %s" % (
+            label, row["原文件名"], row["新文件名"] or "不改名"))
 
     def _remove_selected(self):
         """把选中的行从本次计划中排除（不影响磁盘文件）。"""
@@ -443,13 +536,16 @@ class PhotoPage(PageBase):
             except Exception:
                 post(self.tag, "error", traceback.format_exc())
 
+        worker = threading.Thread(target=work, daemon=True)
         try:
-            threading.Thread(target=work, daemon=True).start()
+            worker.start()
         except Exception as e:
             self.app.release()
             self.app.progress_done()
             self._log("[x] 无法启动执行线程：%s" % e)
             messagebox.showerror("错误", "无法启动执行线程：\n%s" % e)
+            return
+        self.worker = worker
 
     def _on_applied(self, res):
         self.app.release()

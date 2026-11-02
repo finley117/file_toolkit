@@ -30,7 +30,6 @@ class SettingsPage(PageBase):
         ttk = self.ttk
         self.frame = ttk.Frame(parent)
         f = self.frame
-        f.columnconfigure(1, weight=1)
 
         ttk.Label(f, text="哈希算法").grid(row=0, column=0, sticky="w",
                                            padx=10, pady=(14, 4))

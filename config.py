@@ -27,15 +27,11 @@ DEFAULTS = {
         "ffprobe_path": "",
     },
     "checker": {
-        "base": "",
-        "extra": "",
-        "out": "",
         "min_kb": 1,
         "hidden": False,
         "only_extra": True,
     },
     "photo": {
-        "source_dir": "",
         "template": "{type}_{date}_{time}",
         "include_subdir": True,
         "date_basis": "拍摄日期",
@@ -44,13 +40,24 @@ DEFAULTS = {
     },
     "dedup": {
         "keyword_rule": "",
-        "src": "",
-        "dst": "",
-        "quar": "",
         "min_kb": 1,
         "keep": "最早优先",
     },
 }
+
+# 这些字段以前会记住上次选的目录；现在目录框每次启动都是空的，读入时一并丢掉，
+# 免得旧配置里还留着一堆没用的绝对路径。
+_UNUSED_KEYS = (("checker", "base"), ("checker", "extra"), ("checker", "out"),
+                ("photo", "source_dir"),
+                ("dedup", "src"), ("dedup", "dst"), ("dedup", "quar"))
+
+
+def _drop_unused(cfg):
+    for section, key in _UNUSED_KEYS:
+        part = cfg.get(section)
+        if isinstance(part, dict):
+            part.pop(key, None)
+    return cfg
 
 
 def config_path():
@@ -79,10 +86,10 @@ def load(path=None):
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return json.loads(json.dumps(DEFAULTS))
+        return _drop_unused(json.loads(json.dumps(DEFAULTS)))
     if not isinstance(data, dict):
-        return json.loads(json.dumps(DEFAULTS))
-    return _deep_merge(DEFAULTS, data)
+        return _drop_unused(json.loads(json.dumps(DEFAULTS)))
+    return _drop_unused(_deep_merge(DEFAULTS, data))
 
 
 def save(cfg, path=None):
