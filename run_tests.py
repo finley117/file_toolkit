@@ -19,6 +19,7 @@ import threading
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+import common                        # noqa: E402
 import config                        # noqa: E402
 import dedup_page                    # noqa: E402
 import empty_dirs                    # noqa: E402
@@ -28,8 +29,10 @@ import media_scanner                 # noqa: E402
 import media_query                   # noqa: E402
 import photo_media                   # noqa: E402
 import photo_rename                  # noqa: E402
+import unique_page                   # noqa: E402
+import merge_page                    # noqa: E402
 from checker_page import CheckerPage  # noqa: E402
-from common import (DEFAULT_ALGO, SRC_BASE, checker_execute,  # noqa: E402
+from common import (DEFAULT_ALGO, SRC_BASE, SRC_EXTRA, checker_execute,  # noqa: E402
                     checker_groups, checker_plan, compile_keyword_rule, copy_mark,
                     dedup_analyze, dedup_execute, extract_keyword, preflight, scan_rows)
 from util import (is_drive_root, long_path, paths_overlap,  # noqa: E402
@@ -480,6 +483,173 @@ def test_junk_move(tmp):
                                  os.path.join(tmp, "recycle3", "dirs"))
     check("父目录还有未勾选的子目录时跳过",
           res3["skipped"] == 1 and os.path.isdir(os.path.join(root3, "p", "q")), res3)
+
+
+def test_unique_extra(tmp):
+    print("找不重复：内容比对 + 拷贝")
+    base = os.path.join(tmp, "uniq_base")
+    extra = os.path.join(tmp, "uniq_extra")
+    make(os.path.join(base, "keep_a.jpg"), 100, fill=b"A")
+    make(os.path.join(base, "keep_b.jpg"), 200, fill=b"B")
+    make(os.path.join(extra, "copy_a.jpg"), 100, fill=b"A")     # 同内容不同名 → 重复
+    make(os.path.join(extra, "keep_a.jpg"), 100, fill=b"Z")     # 同名不同内容 → 独有
+    make(os.path.join(extra, "small.jpg"), 50, fill=b"S")       # 大小没出现过 → 独有
+    make(os.path.join(extra, "copy_b.jpg"), 200, fill=b"B")     # 重复
+
+    stop = threading.Event()
+    base_rows, _ = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)
+    extra_rows, _ = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)
+    items, counts = unique_page.find_unique(base_rows, extra_rows, extra, 2, stop,
+                                        DEFAULT_ALGO, lambda d, t: None)
+    rels = [i["rel"] for i in items]
+    check("按内容判独有：同名不同内容、大小没出现过都算独有",
+          rels == ["keep_a.jpg", "small.jpg"], rels)
+    check("相同内容的不同文件算重复",
+          counts["dup"] == 2 and counts["unknown"] == 0, counts)
+
+    dst = os.path.join(tmp, "uniq_out")
+    res = unique_page.copy_unique(items, dst, stop, lambda d, t: None)
+    check("拷贝成功且保留相对路径",
+          res["ok"] == 2 and os.path.isfile(os.path.join(dst, "keep_a.jpg"))
+          and os.path.isfile(os.path.join(dst, "small.jpg")), res)
+    check("源目录文件仍在（拷贝不是移动）",
+          os.path.isfile(os.path.join(extra, "keep_a.jpg")), None)
+    check("清单写在输出目录同级",
+          bool(res["manifest"]) and os.path.dirname(res["manifest"]) == tmp
+          and os.path.basename(res["manifest"]) == "uniq_out_清单.txt", res["manifest"])
+
+    res2 = unique_page.copy_unique(items, dst, stop, lambda d, t: None)
+    check("目标已存在时跳过、不覆盖", res2["ok"] == 0 and res2["skip"] == 2, res2)
+
+    # 主目录同尺寸的那份读不出来：不能判独有，记“无法判断”
+    base2 = os.path.join(tmp, "uniq2_base")
+    extra2 = os.path.join(tmp, "uniq2_extra")
+    make(os.path.join(base2, "bad.jpg"), 300, fill=b"Q")
+    make(os.path.join(extra2, "x.jpg"), 300, fill=b"R")
+    orig = common.digest_file
+
+    def fake(path, algo, stop_ev):
+        if os.path.basename(path) == "bad.jpg":
+            raise OSError("模拟读失败")
+        return orig(path, algo, stop_ev)
+
+    common.digest_file = fake
+    try:
+        b2, _ = scan_rows(base2, 0, False, stop, SRC_BASE, lambda n: None)
+        e2, _ = scan_rows(extra2, 0, False, stop, SRC_EXTRA, lambda n: None)
+        _, c2 = unique_page.find_unique(b2, e2, extra2, 2, stop, DEFAULT_ALGO, lambda d, t: None)
+    finally:
+        common.digest_file = orig
+    check("主目录同尺寸文件读失败 → 判无法判断",
+          c2["unknown"] == 1 and c2["unique"] == 0, c2)
+
+
+def test_merge_plan(tmp):
+    print("子目录合并：计划")
+    root = os.path.join(tmp, "mg")
+    make(os.path.join(root, "top.txt"), 10)
+    make(os.path.join(root, "a", "x.jpg"), 10)
+    make(os.path.join(root, "a", "top.txt"), 20)
+    make(os.path.join(root, "b", "x.jpg"), 30)
+    items, stats = merge_page.plan_merge(root, False)
+    by_rel = {i["rel"]: i["target"] for i in items}
+    check("只列子目录里的文件", stats["total"] == 3 and len(items) == 3, stats)
+    check("与顶层同名 → _001",
+          by_rel[os.path.join("a", "top.txt")] == "top_001.txt", by_rel)
+    check("两个子目录同名 → 第二个 _001",
+          by_rel[os.path.join("b", "x.jpg")] == "x_001.jpg", by_rel)
+    check("不冲突的保持原名",
+          by_rel[os.path.join("a", "x.jpg")] == "x.jpg", by_rel)
+
+    hid = os.path.join(root, "c", "hidden.txt")
+    make(hid, 5)
+    mark_hidden(hid)
+    items2, _ = merge_page.plan_merge(root, False)
+    check("默认跳过隐藏/系统文件",
+          all("hidden.txt" not in i["rel"] for i in items2), None)
+    items3, _ = merge_page.plan_merge(root, True)
+    check("勾选后包含隐藏文件",
+          any("hidden.txt" in i["rel"] for i in items3), None)
+
+
+def test_merge_execute(tmp):
+    print("子目录合并：执行")
+    root = os.path.join(tmp, "mg2")
+    make(os.path.join(root, "top.txt"), 10)
+    make(os.path.join(root, "a", "x.jpg"), 10)
+    make(os.path.join(root, "a", "top.txt"), 20)
+    make(os.path.join(root, "b", "x.jpg"), 30)
+    items, _ = merge_page.plan_merge(root, False)
+    res = merge_page.execute_merge(items, root, threading.Event(), lambda d, t: None)
+    names = sorted(f for f in os.listdir(root) if os.path.isfile(os.path.join(root, f)))
+    check("文件都移到顶层并按 _001 改名",
+          res["ok"] == 3
+          and names == ["top.txt", "top_001.txt", "x.jpg", "x_001.jpg"], (res, names))
+    check("空子目录保留",
+          os.path.isdir(os.path.join(root, "a"))
+          and os.listdir(os.path.join(root, "a")) == [], None)
+
+
+def test_unique_bytes(tmp):
+    print("找不重复：逐字节对比")
+    base = os.path.join(tmp, "ub_base")
+    extra = os.path.join(tmp, "ub_extra")
+    make(os.path.join(base, "a.jpg"), 100, fill=b"A")
+    make(os.path.join(base, "b.jpg"), 200, fill=b"B")
+    make(os.path.join(extra, "a_copy.jpg"), 100, fill=b"A")     # 同内容 → 重复
+    make(os.path.join(extra, "a.jpg"), 100, fill=b"Z")          # 同名不同内容 → 独有
+    make(os.path.join(extra, "b_copy.jpg"), 200, fill=b"B")     # 重复
+    make(os.path.join(extra, "c.jpg"), 50, fill=b"C")           # 尺寸没出现过 → 独有
+
+    stop = threading.Event()
+    b = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+    e = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+    items, counts = unique_page.find_unique_bytes(b, e, extra, 2, stop, lambda d, t: None)
+    check("逐字节：判重与判独有正确",
+          sorted(i["rel"] for i in items) == ["a.jpg", "c.jpg"]
+          and counts["dup"] == 2 and counts["unknown"] == 0,
+          (counts, sorted(i["rel"] for i in items)))
+
+    items2, counts2 = unique_page.find_unique_bytes(b, e, extra, 2, stop,
+                                                    lambda d, t: None, cap=10)
+    check("逐字节：流式路径结果一致",
+          sorted(i["rel"] for i in items2) == sorted(i["rel"] for i in items)
+          and counts2 == counts, (counts2, counts))
+
+
+def test_unique_cache(tmp):
+    print("找不重复：指纹缓存")
+    base = os.path.join(tmp, "uc_base")
+    extra = os.path.join(tmp, "uc_extra")
+    make(os.path.join(base, "a.jpg"), 100, fill=b"A")
+    make(os.path.join(extra, "a.jpg"), 100, fill=b"Z")
+    make(os.path.join(extra, "b.jpg"), 100, fill=b"A")        # 与主目录同内容
+
+    stop = threading.Event()
+    bc, ec = {}, {}
+    b1 = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+    e1 = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+    items1, c1 = unique_page.find_unique(b1, e1, extra, 2, stop, DEFAULT_ALGO,
+                                         lambda d, t: None, base_cache=bc, extra_cache=ec)
+    check("第一次算完两边都有缓存", bool(bc) and bool(ec), (len(bc), len(ec)))
+
+    orig = common.digest_file
+
+    def boom(*a, **k):
+        raise AssertionError("缓存未命中，重新读盘了")
+
+    common.digest_file = boom
+    try:
+        b2 = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+        e2 = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+        items2, c2 = unique_page.find_unique(b2, e2, extra, 2, stop, DEFAULT_ALGO,
+                                             lambda d, t: None,
+                                             base_cache=bc, extra_cache=ec)
+    finally:
+        common.digest_file = orig
+    check("第二次全部命中缓存、结果一致",
+          [i["rel"] for i in items2] == [i["rel"] for i in items1] and c2 == c1,
+          (c2, c1))
 
 
 def test_scan_errors(tmp):
@@ -1011,6 +1181,11 @@ def main():
         test_scan_skip(tmp)
         test_junk_scan(tmp)
         test_junk_move(tmp)
+        test_merge_plan(tmp)
+        test_merge_execute(tmp)
+        test_unique_extra(tmp)
+        test_unique_bytes(tmp)
+        test_unique_cache(tmp)
         test_scan_files(tmp)
         test_scan_errors(tmp)
         test_scan_long(tmp)

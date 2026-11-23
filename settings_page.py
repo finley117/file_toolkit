@@ -21,9 +21,11 @@ class SettingsPage(PageBase):
         self.var_algo = tk.StringVar(value=DEFAULT_ALGO)
         self.var_workers = tk.IntVar(value=4)
         self.var_ffprobe = tk.StringVar()
+        self.var_use_hash = tk.BooleanVar(value=True)
         app.var_algo = self.var_algo
         app.var_workers = self.var_workers
         app.var_ffprobe = self.var_ffprobe
+        app.var_use_hash = self.var_use_hash
         self._build_ui(parent)
 
     def _build_ui(self, parent):
@@ -69,6 +71,13 @@ class SettingsPage(PageBase):
         ttk.Label(f, text="留空＝自动查找（exe 同级 / tools 子目录）；都没有则退回内置解析").grid(
             row=5, column=1, columnspan=3, sticky="w", padx=10, pady=(0, 12))
 
+        self.chk_hash = ttk.Checkbutton(f, text="使用哈希对比（不勾＝逐字节比对）",
+                                        variable=self.var_use_hash)
+        self.chk_hash.grid(row=6, column=0, columnspan=2, sticky="w",
+                           padx=10, pady=(4, 2))
+        ttk.Label(f, text="只作用于「找不重复」页；逐字节模式不读全文时更快，但每次都要重新比").grid(
+            row=7, column=1, columnspan=3, sticky="w", padx=10, pady=(0, 12))
+
     def set_enabled(self, flag):
         self._algo_cb.configure(state="readonly" if flag else "disabled")
         self._workers_sp.configure(state="normal" if flag else "disabled")
@@ -76,3 +85,4 @@ class SettingsPage(PageBase):
         st = "normal" if flag else "disabled"
         self._ff_pick.configure(state=st)
         self._ff_clear.configure(state=st)
+        self.chk_hash.configure(state=st)

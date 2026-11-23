@@ -18,6 +18,8 @@ from media_page import MediaPage
 from photo_page import PhotoPage
 from settings_page import SettingsPage
 from cleanup_page import CleanupPage
+from unique_page import UniquePage
+from merge_page import MergePage
 
 
 class App:
@@ -54,6 +56,7 @@ class App:
             workers = 4
         self.var_workers.set(min(32, max(1, workers)))
         self.var_ffprobe.set(str(config.get_value(self.cfg, "app.ffprobe_path", "")))
+        self.var_use_hash.set(bool(config.get_value(self.cfg, "unique.use_hash", False)))
         self._apply_ffprobe()
         geo = str(config.get_value(self.cfg, "app.geometry", "") or "")
         if geo and "x" in geo:
@@ -77,6 +80,7 @@ class App:
         config.set_value(self.cfg, "app.geometry", self.root.geometry())
         config.set_value(self.cfg, "app.last_tab", self.nb.index(self.nb.select()))
         config.set_value(self.cfg, "app.ffprobe_path", self.var_ffprobe.get().strip())
+        config.set_value(self.cfg, "unique.use_hash", bool(self.var_use_hash.get()))
         for page in self.pages.values():
             page.save_cfg()
         ok = config.save(self.cfg)
@@ -171,7 +175,7 @@ class App:
         self.pb = ttk.Progressbar(bottom, mode="determinate", maximum=100)
         self.pb.pack(fill="x", pady=(10, 4))
         self.lbl = ttk.Label(bottom, text=f"File Toolkit v{VER}　|　"
-                                          f"查重清理 · 查重(关键字) · 媒体索引 · 照片重命名 · 垃圾清理 · 设置"
+                                          f"查重清理 · 查重(关键字) · 找不重复 · 媒体索引 · 照片重命名 · 垃圾清理 · 子目录合并 · 设置"
                                           f"　|　任一处任务运行时其他页签暂停")
         self.lbl.pack(fill="x")
 
@@ -184,20 +188,25 @@ class App:
         self.med_failed = False
         self.photo = PhotoPage(self.nb, self)
         self.clean = CleanupPage(self.nb, self)
+        self.uniq = UniquePage(self.nb, self)
+        self.merge = MergePage(self.nb, self)
         self.set = SettingsPage(self.nb, self)
         self.nb.add(self.chk.frame, text="  查重清理  ")
         self.nb.add(self.ded.frame, text="  查重(关键字)  ")
+        self.nb.add(self.uniq.frame, text="  找不重复  ")
         self.nb.add(self.med_holder, text="  媒体索引  ")
         self.nb.add(self.photo.frame, text="  照片重命名  ")
         self.nb.add(self.clean.frame, text="  垃圾清理  ")
+        self.nb.add(self.merge.frame, text="  子目录合并  ")
         self.nb.add(self.set.frame, text="  设置  ")
-        self.pages = {"chk": self.chk, "ded": self.ded, "clean": self.clean,
+        self.pages = {"chk": self.chk, "ded": self.ded, "uniq": self.uniq,
+                      "merge": self.merge, "clean": self.clean,
                       "set": self.set, "photo": self.photo}
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _on_tab_changed(self, _ev=None):
         try:
-            if self.nb.index(self.nb.select()) == 2:
+            if self.nb.select() == str(self.med_holder):
                 self._ensure_media()
         except self.tk.TclError:
             pass

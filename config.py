@@ -31,6 +31,12 @@ DEFAULTS = {
         "hidden": False,
         "only_extra": True,
     },
+    "unique": {
+        "use_hash": True,
+    },
+    "merge": {
+        "hidden": False,
+    },
     "photo": {
         "template": "{type}_{date}_{time}",
         "include_subdir": True,
