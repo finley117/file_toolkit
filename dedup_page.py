@@ -118,7 +118,7 @@ class DedupPage(PageBase):
         config.set_value(cfg, "dedup.keyword_rule", self.var_rule.get().strip())
         try:
             config.set_value(cfg, "dedup.min_kb", int(self.var_minsize.get()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, self.tk.TclError):
             pass
         config.set_value(cfg, "dedup.keep", self.var_keep.get())
 

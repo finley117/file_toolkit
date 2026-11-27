@@ -38,8 +38,11 @@ class App:
         self.owner = None
         self._closing = False
         self.cfg = config.load()
+        self._cfg_note = config.LOAD_NOTE
         self._build()
         self._load_cfg()
+        if self._cfg_note:
+            self.set_status(self._cfg_note)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll)
 
@@ -56,7 +59,7 @@ class App:
             workers = 4
         self.var_workers.set(min(32, max(1, workers)))
         self.var_ffprobe.set(str(config.get_value(self.cfg, "app.ffprobe_path", "")))
-        self.var_use_hash.set(bool(config.get_value(self.cfg, "unique.use_hash", False)))
+        self.var_use_hash.set(bool(config.get_value(self.cfg, "unique.use_hash", True)))
         self._apply_ffprobe()
         geo = str(config.get_value(self.cfg, "app.geometry", "") or "")
         if geo and "x" in geo:

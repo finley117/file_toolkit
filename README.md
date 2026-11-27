@@ -187,6 +187,7 @@ run_tests.py           # 回归测试（不启动界面，全绿才打包）
 | [BUILD.md](BUILD.md) | 构建命令、产物结构、冒烟验证 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
 | [TODO.md](TODO.md) | 待处理事项 |
+| [CHANGES_20261127.md](CHANGES_20261127.md) | 第 4 批小修：逐条原因与影响评估 |
 
 ## 版本约定
 

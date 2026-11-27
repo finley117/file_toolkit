@@ -249,6 +249,9 @@ class MergePage(PageBase):
         self.app.progress_done()
         self.btn_preview.config(state="normal")
         self.btn_stop.config(state="disabled")
+        if self.cancel.is_set():       # 预览开始时已置 _valid=False、清表，这里只提示
+            self._log("[!] 预览已停止，结果不完整，请重新预览")
+            return
         if root != self.var_dir.get().strip():
             self._valid = False
             self.items = []

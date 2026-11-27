@@ -609,8 +609,9 @@ class MediaPage(PageBase):
                 skipped += 1
                 self.log_msg('跳过(文件夹含多个关键字): ' + d)
                 continue
-            if not os.path.isdir(d):
+            if not os.path.isdir(long_path(d)):
                 skipped += 1
+                self.log_msg('跳过(目录不存在): ' + d)
                 continue
             word = next(iter(words))
             if not self._valid_name(word):
@@ -879,16 +880,6 @@ class MediaPage(PageBase):
             return
         if not self.app.acquire(self):
             return
-        try:
-            c = db.conn()
-            try:
-                db.set_rule(c, rule)
-            finally:
-                c.close()
-        except Exception as e:
-            self._release_rule()
-            messagebox.showerror('错误', '保存规则失败:\n%s' % e)
-            return
         self.rule_cancel.clear()
         self.app.progress_start('重建关键字…')
         self.btn_stop.config(text='停止重建', state='normal')
@@ -912,7 +903,7 @@ class MediaPage(PageBase):
                 c, rule,
                 on_progress=lambda d, t: self.app.post(self.tag, 'rule_prog', (d, t)),
                 cancel=self.rule_cancel)
-            msg = '规则应用完成, 已重建关键字' if ok else '重建已取消, 关键字未改变'
+            msg = '规则应用完成, 已重建关键字' if ok else '重建已取消, 关键字和规则都未改变'
         except re.error as e:
             msg = '正则错误: %s' % e
         except Exception as e:

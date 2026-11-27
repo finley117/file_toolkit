@@ -264,11 +264,6 @@ def get_rule(c):
     return row[0].strip() if row and row[0] and row[0].strip() else DEFAULT_RULE
 
 
-def set_rule(c, rule):
-    c.execute('UPDATE settings SET keyword_rule=? WHERE id=1', ((rule or '').strip(),))
-    c.commit()
-
-
 def _signature(rule):
     return EXTRACT_VERSION + '|' + (rule or '').strip()
 
@@ -350,7 +345,8 @@ def apply_rule_to_keywords(c, rule, on_progress=None, cancel=None):
             c.rollback()
             return False
         c.execute('DELETE FROM keywords WHERE id NOT IN (SELECT keyword_id FROM file_keywords)')
-        c.execute('UPDATE settings SET applied_rule=? WHERE id=1', (_signature(rule),))
+        c.execute('UPDATE settings SET applied_rule=?, keyword_rule=? WHERE id=1',
+                  (_signature(rule), (rule or '').strip()))
         c.commit()
     except Exception:
         c.rollback()

@@ -178,7 +178,7 @@ class PhotoPage(PageBase):
         lines = ["可用变量："] + ["  %-12s %s" % (k, d) for k, d in photo_rename.TEMPLATE_VARS]
         messagebox.showinfo("模板变量", "\n".join(lines))
 
-    def _save_cfg(self):
+    def save_cfg(self):
         config.set_value(self.cfg, "photo.template", self.var_tpl.get())
         config.set_value(self.cfg, "photo.include_subdir", bool(self.var_sub.get()))
         config.set_value(self.cfg, "photo.date_basis", self.var_basis.get())
@@ -253,7 +253,7 @@ class PhotoPage(PageBase):
         if not self.app.acquire(self):
             return
 
-        if not self._save_cfg():
+        if not self.save_cfg():
             self._log("[!] 配置保存失败（程序目录不可写），本次设置不会被记住")
         self.tree.delete(*self.tree.get_children())
         self.result = None
@@ -446,7 +446,7 @@ class PhotoPage(PageBase):
         if dt is None and not keep:
             messagebox.showinfo("提示", "这个文件取不到%s" % label)
             return
-        photo_rename.replan_row(row, self.var_tpl.get(), dt,
+        photo_rename.replan_row(row, self._plan_tpl, dt,
                                 self._taken_except(row), keep_original=keep)
         self.tree.item(iid, values=(
             row["序号"], row["所在目录"], row["原文件名"], row["新文件名"] or "-",

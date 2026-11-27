@@ -24,7 +24,7 @@ from util import (human_size, is_drive_root, long_path, norm_path,
 
 
 APP = "File Toolkit"
-VER = "20261101"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
+VER = "20261127"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
 _CHUNK = 4 << 20
 BENCH_MB = 32
 _TODO = "todo"
@@ -353,8 +353,10 @@ def dedup_analyze(src, dst, quarantine, workers, min_bytes, keep, algo,
     on_log(f"[i] 大小分组 {len(cands)} 组，需计算哈希 {len(flat)} 个文件")
     if flat:
         on_log("[i] 计算哈希 ...")
-        hash_items(flat, max(1, workers), stop, algo,
-                   lambda d, t: on_progress(d, t) if on_progress else None)
+        fail = hash_items(flat, max(1, workers), stop, algo,
+                          lambda d, t: on_progress(d, t) if on_progress else None)
+        if fail:
+            on_log(f"[!] 哈希失败 {fail} 个，未参与内容比对")
 
     groups = []
     for g in cands:

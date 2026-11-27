@@ -113,6 +113,27 @@ def test_config_drop_dirs(tmp):
           cfg["checker"]["min_kb"] == 2 and cfg["photo"]["template"] == "{date}", cfg)
 
 
+def test_config_bad_file(tmp):
+    """读不出来的配置要留档，不能关窗时被默认值静默覆盖。"""
+    print("配置：损坏留档 / 带 BOM")
+    p = os.path.join(tmp, "cfg_bad.json")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("{ 这不是 json")
+    cfg = config.load(p)
+    check("损坏的配置回默认值",
+          cfg["checker"] == config._defaults()["checker"], cfg["checker"])
+    check("损坏的配置被改名留档",
+          not os.path.exists(p) and os.path.exists(p + ".bad"), tmp)
+    check("留档时给出提示", "另存为" in config.LOAD_NOTE, config.LOAD_NOTE)
+
+    p2 = os.path.join(tmp, "cfg_bom.json")
+    with open(p2, "w", encoding="utf-8-sig") as f:
+        json.dump({"checker": {"min_kb": 7}}, f)
+    cfg2 = config.load(p2)
+    check("带 BOM 的配置能读出来", cfg2["checker"]["min_kb"] == 7, cfg2["checker"])
+    check("正常读取不留提示", config.LOAD_NOTE == "", config.LOAD_NOTE)
+
+
 def test_paths():
     print("路径校验")
     check("父子目录算重叠", paths_overlap(r"D:\a", r"D:\a\b"))
@@ -249,7 +270,7 @@ def test_scan_skip(tmp):
 
 
 def test_scan_long(tmp):
-    """超长路径：能扫到，且结果里不带 \\?\ 前缀。"""
+    r"""超长路径：能扫到，且结果里不带 \\?\ 前缀。"""
     print("超长路径扫描")
     deep = os.path.join(tmp, "long")
     for _ in range(10):
@@ -1173,6 +1194,7 @@ def main():
         test_csv_export(tmp)
         test_copy_mark()
         test_config_drop_dirs(tmp)
+        test_config_bad_file(tmp)
         test_paths()
         test_preflight(tmp)
         test_unique_path(tmp)

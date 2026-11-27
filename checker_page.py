@@ -153,6 +153,8 @@ class CheckerPage(PageBase):
                 pass
         if not flag:
             self.btn_remove.config(state="disabled")
+        else:
+            self._refresh_remove_btn()
         # 任务运行期间锁住参数栏：结果回来时读到的就一定是扫描开始时那组（R-65）
         pstate = "normal" if flag else "disabled"
         for w in (self.ent_dir, self.ent_extra, self.btn_pick_base, self.btn_pick_extra,
@@ -181,7 +183,7 @@ class CheckerPage(PageBase):
         cfg = self.app.cfg
         try:
             config.set_value(cfg, "checker.min_kb", int(self.var_min.get()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, self.tk.TclError):
             pass
         config.set_value(cfg, "checker.hidden", bool(self.var_hidden.get()))
         config.set_value(cfg, "checker.only_extra", bool(self.var_only.get()))
@@ -610,11 +612,11 @@ class CheckerPage(PageBase):
         self.worker = worker
 
     def _removed(self, r):
-        self.app.release()
         self.tree.delete(*self.tree.get_children())
         self.groups = []
         self.scanned = None
         self._reset_sel()
+        self.app.release()      # 先清结果再释放：释放时会重算「移除」，此时应为灰
         skip_txt = f"，未尝试 {r['skipped']}" if r.get("skipped") else ""
         self.app.set_status(f"移除完成：成功 {r['ok']}，失败 {r['fail']}{skip_txt}，"
                             f"保留件副本 {r['copied']}"

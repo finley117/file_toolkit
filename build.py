@@ -140,6 +140,13 @@ def main():
             pyinstaller("onefile")
         else:
             print("[2/3] onefile 跳过（需要时加 --onefile）")
+            stale = os.path.join(DIST, "%s_onefile.exe" % APP)
+            if os.path.isfile(stale):      # 旧版单文件留在 dist 里会被误当成品发出去
+                try:
+                    os.remove(stale)
+                    print("      已删除旧版 %s" % os.path.basename(stale))
+                except OSError as e:
+                    print("      旧版 %s 删不掉（是否正在运行？）：%s" % (os.path.basename(stale), e))
     finally:
         restore_runtime(saved)
         for d in ("build_onedir", "build_onefile", "__pycache__"):

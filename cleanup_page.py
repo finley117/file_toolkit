@@ -13,7 +13,7 @@ import config
 import empty_dirs
 from common import APP
 from page_base import PageBase
-from util import human_size, paths_overlap
+from util import human_size, is_drive_root, paths_overlap
 
 
 class CleanupPage(PageBase):
@@ -175,6 +175,9 @@ class CleanupPage(PageBase):
         if not src or not os.path.isdir(src):
             self.app.mb.showerror(APP, "请先选择要清理的目录")
             return
+        if is_drive_root(src):
+            self.app.mb.showerror(APP, "不能扫描盘根，请选择盘根下的目录")
+            return
         try:
             kb = max(0, int(self.var_kb.get()))
         except Exception:
@@ -242,8 +245,9 @@ class CleanupPage(PageBase):
 
         skip = "，".join("%s %d" % (k, v) for k, v in sorted(stats.items()))
         files = sum(1 for it in items if it["kind"] == "file")
-        self._log("[i] 扫描完成：空文件夹 %d 个、小文件 %d 个%s"
-                  % (len(items) - files, files, ("；跳过：" + skip) if skip else ""))
+        self._log("[i] 扫描完成：空文件夹 %d 个、小文件 %d 个%s%s"
+                  % (len(items) - files, files, ("；跳过：" + skip) if skip else "",
+                     "（已停止，结果不完整）" if self.cancel.is_set() else ""))
         hid = sum(1 for it in items if it["hidden"])
         if hid:
             self._log("[i] 其中 %d 个是隐藏/系统文件，默认未勾选" % hid)

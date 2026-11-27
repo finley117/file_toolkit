@@ -86,15 +86,44 @@ def _deep_merge(base, override):
     return out
 
 
+LOAD_NOTE = ""        # 最近一次读配置出的问题，界面拿去提示
+
+
+def _defaults():
+    return _drop_unused(json.loads(json.dumps(DEFAULTS)))
+
+
+def _quarantine(path):
+    """读不出来就把原文件改名留档；否则关窗时默认值会把它盖掉，设置再也找不回。"""
+    bad = path + ".bad"
+    try:
+        os.replace(path, bad)
+    except OSError:
+        return ""
+    return bad
+
+
 def load(path=None):
+    global LOAD_NOTE
+    LOAD_NOTE = ""
     path = path or config_path()
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, ValueError):
-        return _drop_unused(json.loads(json.dumps(DEFAULTS)))
+    except OSError:
+        return _defaults()                  # 没有文件 / 读不了：正常情况，不留档
+    except ValueError:                      # 含 UnicodeDecodeError：内容坏了
+        bad = _quarantine(path)
+        LOAD_NOTE = ("配置文件读不出来，已另存为 %s，本次使用默认设置"
+                     % os.path.basename(bad) if bad else
+                     "配置文件读不出来，本次使用默认设置")
+        return _defaults()
     if not isinstance(data, dict):
-        return _drop_unused(json.loads(json.dumps(DEFAULTS)))
+        bad = _quarantine(path)
+        LOAD_NOTE = ("配置文件内容不是对象，已另存为 %s，本次使用默认设置"
+                     % os.path.basename(bad) if bad else
+                     "配置文件内容不是对象，本次使用默认设置")
+        return _defaults()
     return _drop_unused(_deep_merge(DEFAULTS, data))
 
 

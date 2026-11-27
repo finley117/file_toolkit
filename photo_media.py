@@ -238,6 +238,13 @@ def _format_focal(num, den):
 
 # ------------------------------------------------------------------ JPEG / TIFF
 
+def _camera_name(make, model):
+    """厂商 + 型号；型号本身已带厂商名时（Canon EOS R5）不再重复一遍。"""
+    if make and model.lower().startswith(make.lower()):
+        return model
+    return (make + " " + model).strip() if make else model
+
+
 def _meta_from_exifread(path):
     meta = empty_meta()
     try:
@@ -272,7 +279,7 @@ def _meta_from_exifread(path):
 
     make = tag("Image Make")
     model = tag("Image Model")
-    meta["Camera"] = (make + " " + model).strip() if make else model
+    meta["Camera"] = _camera_name(make, model)
     meta["Lens"] = tag("EXIF LensModel")
     meta["ISO"] = tag("EXIF ISOSpeedRatings")
     meta["Shutter"] = tag("EXIF ExposureTime")
@@ -369,7 +376,7 @@ def _meta_from_tiff_blob(blob, meta=None):
 
     make = get("0th", piexif.ImageIFD.Make)
     model = get("0th", piexif.ImageIFD.Model)
-    meta["Camera"] = (make + " " + model).strip() if make else model
+    meta["Camera"] = _camera_name(make, model)
     meta["Lens"] = get("Exif", piexif.ExifIFD.LensModel)
 
     raw_iso = exif.get("Exif", {}).get(piexif.ExifIFD.ISOSpeedRatings)
@@ -583,7 +590,7 @@ def _read_mvhd(f, body, box_end):
 # ------------------------------------------------------------------ 入口
 
 # 这些告警是“这次没读到”，文件本身可能没问题（被占用、盘刚好忙）——不要缓存（R-92）
-_TRANSIENT_WARNINGS = ("读取失败", "读取异常")
+_TRANSIENT_WARNINGS = ("读取失败", "读取异常", "ffprobe 失败", "ffprobe 输出解析失败")
 
 
 def _transient_failure(meta):
