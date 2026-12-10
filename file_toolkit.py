@@ -14,7 +14,6 @@ import photo_media
 from checker_page import CheckerPage
 from common import ALGOS, APP, BENCH_MB, DEFAULT_ALGO, VER, benchmark_all
 from dedup_page import DedupPage
-from media_page import MediaPage
 from photo_page import PhotoPage
 from settings_page import SettingsPage
 from cleanup_page import CleanupPage
@@ -219,6 +218,8 @@ class App:
         if self.med is not None or self.med_failed:
             return
         try:
+            # 模块在这里才导入：media_db 会拉起 sqlite3，启动时用不上
+            from media_page import MediaPage
             self.med = MediaPage(self.med_holder, self)
         except Exception as e:
             self.med_failed = True

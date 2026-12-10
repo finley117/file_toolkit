@@ -24,7 +24,7 @@ from util import (human_size, is_drive_root, long_path, norm_path,
 
 
 APP = "File Toolkit"
-VER = "20261127"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
+VER = "20261210"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
 _CHUNK = 4 << 20
 BENCH_MB = 32
 _TODO = "todo"
