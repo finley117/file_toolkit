@@ -1,6 +1,7 @@
 # 构建产物
 dist/
 _stage/
+_stage_*/
 build_*/
 *.spec
 
