@@ -22,9 +22,13 @@ python -m pip install xxhash pillow-heif piexif exifread
 **推荐直接用脚本**（自动读 `VER`、校验 CHANGELOG、保护 `dist` 里的运行数据）：
 
 ```bat
-python run_tests.py     :: 先跑回归，全绿再打包
-python build.py         :: 只打 onedir；加 --onefile 同时打 onefile；加 --smoke 打完全自动启一次
+python run_tests.py              :: 先跑回归，全绿再打包
+python build.py                  :: 只打 onedir；加 --onefile 同时打 onefile；加 --smoke 打完全自动启一次
+python build.py --keep-temp      :: 临时目录不删、旧 _internal 改名留档（受限环境用，见下）
 ```
+
+前提是把 `python` 指到 3.13（`where python` 应指向 `C:\Program Files\Python313\python.exe` 之类，不是
+`...\WindowsApps\python.exe` 那个 0 字节别名）。
 
 下面是等价的手工命令，便于排查问题。
 
@@ -32,7 +36,9 @@ python build.py         :: 只打 onedir；加 --onefile 同时打 onefile；加
 PyInstaller 的静态分析发现不了，不加会在运行时 `ImportError`。
 
 ```bat
-cd /d D:\AI\file_toolkit
+cd /d E:\Feng\workspaces\AI\file_toolkit
+:: 注意：这一行会把 dist 里的 media_index.db / config.json 一起删掉，
+:: build.py 会自动挪走这两份运行数据，手工命令没有这层保护
 del /q dist\*.* 2>nul
 
 set HIDDEN=--hidden-import piexif --hidden-import exifread --hidden-import PIL.Image

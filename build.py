@@ -4,6 +4,7 @@
     python build.py             # 只打 onedir（平时够用）
     python build.py --onefile   # 同时打 onefile（必须先 onedir 后 onefile）
     python build.py --smoke     # 打完自动启动一次，确认能起来
+    python build.py --keep-temp # 不删临时目录、旧 _internal 改名留档（批量删除受限的环境用）
 
 为什么要写它：
   1. 手打 PyInstaller 命令容易漏 --hidden-import，漏了在 exe 里是运行时才报错；
@@ -55,9 +56,9 @@ def run(cmd):
         raise SystemExit("命令失败，已中止")
 
 
-def pyinstaller(mode):
+def pyinstaller(mode, stage):
     name = "%s_%s" % (APP, mode)
-    distpath = STAGE if mode == "onedir" else DIST
+    distpath = stage if mode == "onedir" else DIST
     cmd = [sys.executable, "-m", "PyInstaller", "--%s" % mode, "--windowed", "--noconfirm",
            "--name", name, "file_toolkit.py",
            "--distpath", distpath,
@@ -106,6 +107,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--onefile", action="store_true", help="同时打 onefile")
     ap.add_argument("--smoke", action="store_true", help="打完启动一次确认能起来")
+    ap.add_argument("--keep-temp", action="store_true",
+                    help="临时目录不删、旧 _internal 改名留档（批量删除受限的环境用）")
     args = ap.parse_args()
 
     ver = read_version()
@@ -115,17 +118,29 @@ def main():
         raise SystemExit("CHANGELOG.md 里没有 v%s 小节，先补记录再打包" % ver)
     print("版本：v%s" % ver)
 
-    shutil.rmtree(STAGE, ignore_errors=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stage = os.path.join(ROOT, "_stage_%s" % stamp) if args.keep_temp else STAGE
+    if not args.keep_temp:
+        shutil.rmtree(STAGE, ignore_errors=True)
     for mode in ("onedir", "onefile"):
         shutil.rmtree(os.path.join(ROOT, "build_%s" % mode), ignore_errors=True)
     os.makedirs(DIST, exist_ok=True)
     saved = backup_runtime()
     try:
         print("[1/3] 打包 onedir")
-        out = pyinstaller("onedir")
-        shutil.rmtree(os.path.join(DIST, "_internal"), ignore_errors=True)
+        out = pyinstaller("onedir", stage)
+        internal = os.path.join(DIST, "_internal")
+        if args.keep_temp and os.path.isdir(internal):
+            # 改名是 O(1)，不触发批量删除；留档目录由用户自己清
+            os.replace(internal, "%s_old_%s" % (internal, stamp))
+            print("     旧 _internal 已改名为 _internal_old_%s（可手动删除）" % stamp)
+        else:
+            shutil.rmtree(internal, ignore_errors=True)
         shutil.copytree(out, DIST, dirs_exist_ok=True)
-        shutil.rmtree(STAGE, ignore_errors=True)
+        if args.keep_temp:
+            print("     临时目录保留：%s（可手动删除）" % os.path.basename(stage))
+        else:
+            shutil.rmtree(stage, ignore_errors=True)
 
         # HEIC 是照片页的必需能力，缺了不报错、只是静默降级，所以在这里拦一道
         heic = find_heic(DIST)
@@ -137,7 +152,7 @@ def main():
 
         if args.onefile:
             print("[2/3] 打包 onefile")
-            pyinstaller("onefile")
+            pyinstaller("onefile", stage)
         else:
             print("[2/3] onefile 跳过（需要时加 --onefile）")
             stale = os.path.join(DIST, "%s_onefile.exe" % APP)

@@ -163,7 +163,7 @@ class App:
 
     def _build(self):
         ttk, tk = self.ttk, self.tk
-        outer = ttk.Frame(self.root, padding=(12, 10, 12, 10))
+        outer = ttk.Frame(self.root, padding=(12, 4, 12, 10))
         outer.pack(fill="both", expand=True)
 
         # 会真动文件的按钮统一样式（加粗 + 深红），与"只读"按钮区分开
@@ -182,7 +182,7 @@ class App:
         self.lbl.pack(fill="x")
 
         self.nb = ttk.Notebook(outer)
-        self.nb.pack(fill="both", expand=True, pady=(10, 0))
+        self.nb.pack(fill="both", expand=True, pady=(4, 0))
         self.chk = CheckerPage(self.nb, self)
         self.ded = DedupPage(self.nb, self)
         self.med = None                 # 首次切到该页签才建库，见 _ensure_media
