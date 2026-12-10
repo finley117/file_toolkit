@@ -90,6 +90,8 @@ def restore_runtime(saved):
 def show_products():
     total = 0
     for name in sorted(os.listdir(DIST)):
+        if name.startswith("_internal_old"):
+            continue                      # 留档目录不算产物体积
         full = os.path.join(DIST, name)
         if os.path.isfile(full):
             size = os.path.getsize(full)
@@ -129,14 +131,26 @@ def main():
     try:
         print("[1/3] 打包 onedir")
         out = pyinstaller("onedir", stage)
+        exe_name = "%s_onedir.exe" % APP
         internal = os.path.join(DIST, "_internal")
-        if args.keep_temp and os.path.isdir(internal):
-            # 改名是 O(1)，不触发批量删除；留档目录由用户自己清
-            os.replace(internal, "%s_old_%s" % (internal, stamp))
-            print("     旧 _internal 已改名为 _internal_old_%s（可手动删除）" % stamp)
-        else:
-            shutil.rmtree(internal, ignore_errors=True)
-        shutil.copytree(out, DIST, dirs_exist_ok=True)
+        new_internal = "%s_new_%s" % (internal, stamp)
+        try:
+            # 新树先拷到旁边，再靠改名换上去；中途失败 dist 还是原来那一份
+            shutil.copytree(os.path.join(out, "_internal"), new_internal)
+            shutil.copy2(os.path.join(out, exe_name), os.path.join(DIST, exe_name))
+        except Exception:
+            shutil.rmtree(new_internal, ignore_errors=True)
+            raise
+        old_internal = ""
+        if os.path.isdir(internal):
+            old_internal = "%s_old_%s" % (internal, stamp)
+            os.replace(internal, old_internal)      # 改名是 O(1)，不触发批量删除
+        os.replace(new_internal, internal)
+        if old_internal:
+            if args.keep_temp:
+                print("     旧 _internal 已改名：%s（可手动删除）" % os.path.basename(old_internal))
+            else:
+                shutil.rmtree(old_internal, ignore_errors=True)
         if args.keep_temp:
             print("     临时目录保留：%s（可手动删除）" % os.path.basename(stage))
         else:
