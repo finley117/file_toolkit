@@ -24,7 +24,7 @@ from util import (human_size, is_drive_root, long_path, norm_path,
 
 
 APP = "File Toolkit"
-VER = "20261210"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
+VER = "20261212"  # 版本号＝交付日期（同日多次交付加 a/b），每次交付改这一行
 _CHUNK = 4 << 20
 BENCH_MB = 32
 _TODO = "todo"
@@ -148,6 +148,72 @@ def hash_items(items, workers, stop, algo, on_progress):
     return state["fail"]
 
 
+SAMPLE = 64 << 10           # 采样块：头、尾各 64KB
+_SAMPLE_DIGEST = 16         # 采样摘要长度（blake2b）
+
+
+def cache_key(row):
+    """缓存键：路径 + 大小 + 修改时间。文件一改，键就变，旧摘要自然失效。"""
+    return (os.path.normcase(row["path"]), row["size"], row["mtime"])
+
+
+def read_sample(path, size):
+    """读头、尾各 64KB；文件不超过 64KB 时，头就是全文、尾为空。"""
+    with open(long_path(path), "rb") as f:
+        head = f.read(SAMPLE)
+        if size <= SAMPLE:
+            return head, b""
+        f.seek(size - SAMPLE)
+        return head, f.read(SAMPLE)
+
+
+def make_sample(path, size):
+    """头、尾各算一个 16 字节摘要，返回 (头, 尾)。"""
+    head, tail = read_sample(path, size)
+    return (hashlib.blake2b(head, digest_size=_SAMPLE_DIGEST).digest(),
+            hashlib.blake2b(tail, digest_size=_SAMPLE_DIGEST).digest() if tail else b"")
+
+
+def fill_samples(rows, cache, workers, stop, on_progress):
+    """算采样摘要：先查缓存，缺的并发读；返回 (复用个数, 读失败个数)。"""
+    todo, reused = [], 0
+    for r in rows:
+        hit = cache.get(cache_key(r))
+        if hit is not None:
+            r["sample"] = hit
+            reused += 1
+        else:
+            todo.append(r)
+    if not todo:
+        return reused, 0
+
+    lock = threading.Lock()
+    done = [0]
+    fail = [0]
+
+    def one(r):
+        if stop.is_set():
+            return
+        try:
+            smp = make_sample(r["path"], r["size"])
+            r["sample"] = smp
+            with lock:
+                cache[cache_key(r)] = smp
+        except (OSError, ValueError):
+            r["sample"] = None
+            with lock:
+                fail[0] += 1
+        with lock:
+            done[0] += 1
+            n = done[0]
+        if n % 50 == 0 or n == len(todo):
+            on_progress(n, len(todo))
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        list(ex.map(one, todo))
+    return reused, fail[0]
+
+
 def group_by_hash(items):
     by_size = defaultdict(list)
     for r in items:
@@ -161,21 +227,10 @@ def checker_rank(item):
             item["depth"], item["mtime"], item["path"].lower())
 
 
-def checker_groups(rows, workers, stop, algo, only_extra, on_hash, stat=None):
-    cands = group_by_hash(rows)
-    flat = [r for g in cands for r in g]
-    on_hash(0, len(flat))
-    fail = hash_items(flat, workers, stop, algo, on_hash)
-    if stat is not None and fail:
-        stat["哈希失败"] = fail
-
-    by_hash = defaultdict(list)
-    for r in flat:
-        if r["hash"]:
-            by_hash[(r["size"], r["hash"])].append(r)
-
+def _build_groups(by_key, only_extra):
+    """把「(大小, 组标识) -> 成员」变成查重清理用的组，并标好保留件 / 待移除件。"""
     groups = []
-    for (size, h), members in by_hash.items():
+    for (size, key), members in by_key.items():
         if len(members) < 2:
             continue
         for m in members:
@@ -194,9 +249,45 @@ def checker_groups(rows, workers, stop, algo, only_extra, on_hash, stat=None):
                 continue
             m["deletable"] = True
             m["checked"] = True
-        groups.append({"size": size, "hash": h, "members": members, "keeper": keeper})
+        groups.append({"size": size, "hash": key, "members": members, "keeper": keeper})
     groups.sort(key=lambda g: (-g["size"], -len(g["members"]), g["keeper"]["path"].lower()))
     return groups
+
+
+def checker_groups(rows, workers, stop, algo, only_extra, on_hash, stat=None,
+                   fast=False, sample_cache=None):
+    cands = group_by_hash(rows)
+    if fast and cands:
+        # 快速 hash：只按「大小 + 头尾 64KB」分组，不算全文哈希
+        flat = [r for g in cands for r in g]
+        on_hash(0, 0)
+        reused, _ = fill_samples(flat, sample_cache if sample_cache is not None else {},
+                                 workers, stop, on_hash)
+        if stat is not None and reused:
+            stat["采样复用"] = reused
+        by_key = defaultdict(list)
+        bad = 0
+        for r in flat:
+            smp = r.get("sample")
+            if smp is None:
+                bad += 1                     # 采样读不出来：不参与判重
+                continue
+            by_key[(r["size"], (smp[0] + smp[1]).hex())].append(r)
+        if stat is not None and bad:
+            stat["采样失败"] = bad
+        return _build_groups(by_key, only_extra)
+
+    flat = [r for g in cands for r in g]
+    on_hash(0, len(flat))
+    fail = hash_items(flat, workers, stop, algo, on_hash)
+    if stat is not None and fail:
+        stat["哈希失败"] = fail
+
+    by_hash = defaultdict(list)
+    for r in flat:
+        if r["hash"]:
+            by_hash[(r["size"], r["hash"])].append(r)
+    return _build_groups(by_hash, only_extra)
 
 
 def checker_plan(groups):
@@ -214,11 +305,12 @@ def checker_space(plan):
     return moves + kept, kept
 
 
-def checker_execute(plan, dst, stop, on_progress, algo, only_extra):
+def checker_execute(plan, dst, stop, on_progress, algo, only_extra, fast=False):
     os.makedirs(long_path(dst), exist_ok=True)
     mode_txt = "仅比对额外目录" if only_extra else "全量去重"
+    way = "快速 hash（大小 + 头尾 64KB）" if fast else f"哈希 {algo}"
     manifest = [f"{APP} v{VER}  移除清单  {datetime.now():%Y-%m-%d %H:%M:%S}",
-                f"算法 {algo}   模式 {mode_txt}", f"目标目录 {dst}", ""]
+                f"对比方式 {way}   模式 {mode_txt}", f"目标目录 {dst}", ""]
     ok = fail = copied = skipped = done = 0
     total = sum(len(p["moves"]) for p in plan)
     for gi, item in enumerate(plan, 1):

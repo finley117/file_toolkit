@@ -32,7 +32,7 @@ DEFAULTS = {
         "only_extra": True,
     },
     "unique": {
-        "use_hash": True,
+        "fast": False,
     },
     "merge": {
         "hidden": False,
@@ -55,6 +55,7 @@ DEFAULTS = {
 # 免得旧配置里还留着一堆没用的绝对路径。
 _UNUSED_KEYS = (("checker", "base"), ("checker", "extra"), ("checker", "out"),
                 ("photo", "source_dir"),
+                ("unique", "use_hash"),
                 ("dedup", "src"), ("dedup", "dst"), ("dedup", "quar"))
 
 

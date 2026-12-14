@@ -58,7 +58,7 @@ class App:
             workers = 4
         self.var_workers.set(min(32, max(1, workers)))
         self.var_ffprobe.set(str(config.get_value(self.cfg, "app.ffprobe_path", "")))
-        self.var_use_hash.set(bool(config.get_value(self.cfg, "unique.use_hash", True)))
+        self.var_fast.set(bool(config.get_value(self.cfg, "unique.fast", False)))
         self._apply_ffprobe()
         geo = str(config.get_value(self.cfg, "app.geometry", "") or "")
         if geo and "x" in geo:
@@ -82,7 +82,7 @@ class App:
         config.set_value(self.cfg, "app.geometry", self.root.geometry())
         config.set_value(self.cfg, "app.last_tab", self.nb.index(self.nb.select()))
         config.set_value(self.cfg, "app.ffprobe_path", self.var_ffprobe.get().strip())
-        config.set_value(self.cfg, "unique.use_hash", bool(self.var_use_hash.get()))
+        config.set_value(self.cfg, "unique.fast", bool(self.var_fast.get()))
         for page in self.pages.values():
             page.save_cfg()
         ok = config.save(self.cfg)

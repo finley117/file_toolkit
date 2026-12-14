@@ -26,6 +26,8 @@ class CheckerPage(PageBase):
     def __init__(self, parent, app):
         super().__init__(parent, app)
         self.groups = []
+        self._sample_cache = {}     # 快速 hash 的采样摘要缓存
+        self._fast_used = False     # 本次扫描用的比对方式（台账里要如实写）
         self.n_base = self.n_extra = 0
         self.started = 0.0
         self.worker = None          # 当前后台线程，关窗时用来等它收尾
@@ -254,6 +256,14 @@ class CheckerPage(PageBase):
         except Exception:
             self.app.mb.showerror(APP, "「最小(KB)」与「线程」必须填写数字")
             return
+        fast = bool(self.app.var_fast.get())
+        self._fast_used = fast
+        if fast and not self.app.mb.askyesno(
+                "已开启「快速 hash」",
+                "本轮只比较「大小 + 头尾 64KB」，不会计算全文哈希。\n\n"
+                "判为重复的文件会被移到待移除目录，请务必人工复核。\n\n继续扫描吗？",
+                icon="warning"):
+            return
         if not self.app.acquire(self):
             return
         self.app.stop.clear()
@@ -274,9 +284,9 @@ class CheckerPage(PageBase):
         only_extra = bool(self.var_only.get()) and bool(extra)
         stop = self.app.stop
         post = self.app.post
-        self._log("[i] 开始扫描：%s%s（最小 %d KB，算法 %s，%d 线程）"
+        self._log("[i] 开始扫描：%s%s（最小 %d KB，%s，%d 线程）"
                   % (base, (" + " + extra) if extra else "", min_bytes // 1024,
-                     algo, workers))
+                     "快速 hash（大小 + 头尾 64KB）" if fast else "算法 " + algo, workers))
 
         def work():
             skip_file = skip_writer = None
@@ -324,7 +334,8 @@ class CheckerPage(PageBase):
                     stat = {}
                     groups = checker_groups(rows, workers, stop, algo, only_extra,
                                             lambda d, t: post(self.tag, "hash", (d, t)),
-                                            stat=stat)
+                                            stat=stat, fast=fast,
+                                            sample_cache=self._sample_cache)
                     skipped.update(stat)
                 post(self.tag, "done",
                      (groups, skipped, only_extra, bool(extra), n_base, n_extra, skip_csv))
@@ -363,7 +374,7 @@ class CheckerPage(PageBase):
             self.app.set_status(f"扫描中（{stage}）… 已发现 {n} 个文件")
         elif kind == "hash":
             d, t = payload
-            self.app.progress_det(d, t, f"哈希校验中 {d}/{t}（{self.app.var_algo.get()}）")
+            self.app.progress_det(d, t, f"比对中 {d}/{t}（{self.app.var_algo.get()}）")
         elif kind == "done":
             self._render(*payload)
         elif kind == "rprog":
@@ -402,27 +413,34 @@ class CheckerPage(PageBase):
                 ), tag))
         waste = self._sel_size
         used = time.time() - self.started
+        sample_reuse = skipped.pop("采样复用", 0)
         skip_txt = "，".join(f"{k} {v}" for k, v in sorted(skipped.items()))
         stopped = "（已停止，结果不完整）" if self.app.stop.is_set() else ""
         mode = ("仅比对额外目录" if only_extra else
                 ("基础目录去重" if not has_extra else "全量去重"))
+        way = ("快速 hash（大小 + 头尾 64KB）" if self._fast_used
+               else f"算法 {self.app.var_algo.get()}")
         self.app.progress_done()
         status = (f"完成{stopped}：基础 {self.n_base} 个 / 额外 {self.n_extra} 个文件，"
-                  f"耗时 {used:.1f}s，{mode}，算法 {self.app.var_algo.get()}")
+                  f"耗时 {used:.1f}s，{mode}，{way}")
         if not groups:
             hint = "未发现基础目录与额外目录重复的文件" if has_extra else "未发现重复文件"
             status = f"{hint}{stopped}"
         self._done_status = status
         self.app.set_status(status)
-        self._log("[OK] 扫描完成%s：基础 %d / 额外 %d，重复 %d 组，待移除可回收 %s，耗时 %.1fs"
-                  % (stopped, self.n_base, self.n_extra, len(groups), human_size(waste), used))
+        self._log("[OK] 扫描完成%s：基础 %d / 额外 %d，重复 %d 组，待移除可回收 %s，耗时 %.1fs，%s"
+                  % (stopped, self.n_base, self.n_extra, len(groups), human_size(waste),
+                     used, way))
+        if sample_reuse:
+            self._log("[i] 复用上次的采样摘要 %d 个（没有重新读盘）" % sample_reuse)
         if skip_txt:
             self._log("[i] 跳过明细：" + skip_txt)
         if skip_csv:
             self._log("[i] 逐个文件清单（可核对）：%s" % skip_csv)
         if not self.var_out.get().strip():
             self.var_out.set(self._default_out(self.var_dir.get().strip() or "."))
-        self._stats_text = (f"重复 {len(groups)} 组 / 待移除可回收 {human_size(waste)}"
+        self._stats_text = (f"{'快速 hash' if self._fast_used else '哈希'}："
+                            f"重复 {len(groups)} 组 / 待移除可回收 {human_size(waste)}"
                             f"　|　跳过：{skip_txt or '无'}"
                             f"　|　★ 保留　– 不处理　☑ 待移除（单击切换）　双击定位")
         self.stats.config(text=self._stats_text)
@@ -525,6 +543,7 @@ class CheckerPage(PageBase):
     def _update_stats(self):
         groups = sum(1 for n in self._group_n.values() if n)
         self._stats_text = (
+            f"{'快速 hash' if self._fast_used else '哈希'}："
             f"待移除 {self._sel} 个文件 / {groups} 组 / 释放 {human_size(self._sel_size)}"
             f"　|　保留件副本占额外 {human_size(self._copy_size)}"
             f"　|　★ 保留　– 不处理　☑ 待移除（单击切换）　双击定位")
@@ -595,7 +614,8 @@ class CheckerPage(PageBase):
         def work():
             try:
                 r = checker_execute(plan, dst, stop,
-                                    lambda d, t: post(self.tag, "rprog", (d, t)), algo, only_extra)
+                                    lambda d, t: post(self.tag, "rprog", (d, t)), algo,
+                                    only_extra, fast=self._fast_used)
                 post(self.tag, "removed", r)
             except Exception:
                 post(self.tag, "error", traceback.format_exc())

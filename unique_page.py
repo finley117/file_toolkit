@@ -10,18 +10,13 @@ import threading
 import time
 import traceback
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tkinter import messagebox, ttk
 
-from common import APP, SRC_BASE, SRC_EXTRA, hash_items, preflight, scan_rows
+from common import (APP, SRC_BASE, SRC_EXTRA, cache_key, fill_samples, hash_items,
+                    preflight, scan_rows)
 from page_base import PageBase
 from util import human_size, is_drive_root, long_path, paths_overlap, transfer
-
-
-def _cache_key(row):
-    """缓存键：路径 + 大小 + 修改时间。文件一改，键就变，旧指纹自然失效。"""
-    return (os.path.normcase(row["path"]), row["size"], row["mtime"])
 
 
 def find_unique(base_rows, extra_rows, extra_root, workers, stop, algo,
@@ -30,7 +25,7 @@ def find_unique(base_rows, extra_rows, extra_root, workers, stop, algo,
 
     大小先预筛：主目录里根本没有这个大小的文件，一定独有，不必哈希。
     只有大小在两边都出现的文件才需要算哈希。
-    base_cache / extra_cache 是内存里的指纹缓存（键见 _cache_key）：
+    base_cache / extra_cache 是内存里的指纹缓存（键见 common.cache_key）：
     命中就跳过读盘，算完把成功的指纹写回去；读失败的不缓存，下次还会重试。
     返回 (items, counts)；items 每项带 rel（相对次目录的路径）与 checked=True。
     """
@@ -44,7 +39,7 @@ def find_unique(base_rows, extra_rows, extra_root, workers, stop, algo,
         if not cache:
             return
         for r in rows:
-            hit = cache.get(_cache_key(r))
+            hit = cache.get(cache_key(r))
             if hit:
                 r["hash"] = hit
                 reused += 1
@@ -69,7 +64,7 @@ def find_unique(base_rows, extra_rows, extra_root, workers, stop, algo,
             return
         for r in rows:
             if r["hash"]:
-                cache[_cache_key(r)] = r["hash"]
+                cache[cache_key(r)] = r["hash"]
 
     save(base_rows, base_cache)
     save(extra_rows, extra_cache)
@@ -102,6 +97,78 @@ def find_unique(base_rows, extra_rows, extra_root, workers, stop, algo,
 
     items.sort(key=lambda it: it["rel"].lower())
     return items, {"unique": len(items), "dup": dup, "unknown": unknown}
+
+
+def find_unique_fast(base_rows, extra_rows, extra_root, workers, stop,
+                     on_progress, stat=None, base_sample=None, extra_sample=None):
+    """快速模式：只比「大小 + 头尾各 64KB 的摘要」，不算全文哈希，也不看修改时间。
+
+    - 采样不同   → 独有；
+    - 采样相同   → 重复（不读全文）；
+    - 采样读不出来 → 无法判断。
+
+    取舍：头尾相同、中段不同的文件会被判成重复。这个模式默认关闭，日志会写明
+    有多少个是凭采样判定的。
+    """
+    base_sample = base_sample if base_sample is not None else {}
+    extra_sample = extra_sample if extra_sample is not None else {}
+
+    by_size_base = {}
+    for r in base_rows:
+        by_size_base.setdefault(r["size"], []).append(r)
+    common = [r for r in extra_rows if r["size"] in by_size_base]
+
+    on_progress(0, 0)
+    b_cand = [r for s in {r["size"] for r in common} for r in by_size_base[s]]
+    sample_reuse, sample_fail = fill_samples(
+        b_cand, base_sample, workers, stop, on_progress)
+    reuse2, fail2 = fill_samples(common, extra_sample, workers, stop, on_progress)
+    sample_reuse += reuse2
+    sample_fail += fail2
+
+    index = set()          # {(大小, 头尾摘要)}
+    bad_sizes = set()      # 主目录里同尺寸但采样读不出来的
+    for r in b_cand:
+        smp = r.get("sample")
+        if smp is None:
+            bad_sizes.add(r["size"])
+        else:
+            index.add((r["size"], smp))
+
+    unique, dup, unknown = [], 0, 0
+    for r in extra_rows:
+        if stop.is_set():
+            break
+        if r["size"] not in by_size_base:
+            unique.append(r)
+            continue
+        smp = r.get("sample")
+        if smp is None:
+            unknown += 1
+            continue
+        if (r["size"], smp) in index:
+            dup += 1
+        elif r["size"] in bad_sizes:
+            unknown += 1
+        else:
+            unique.append(r)
+
+    out = []
+    for r in unique:
+        it = dict(r)
+        it["rel"] = os.path.relpath(it["path"], extra_root)
+        it["checked"] = True
+        out.append(it)
+    out.sort(key=lambda x: x["rel"].lower())
+
+    if stat is not None:
+        if dup:
+            stat["采样判重"] = dup
+        if sample_reuse:
+            stat["采样复用"] = sample_reuse
+        if sample_fail:
+            stat["采样失败"] = sample_fail
+    return out, {"unique": len(out), "dup": dup, "unknown": unknown}
 
 
 def copy_unique(items, dst, stop, on_progress):
@@ -158,129 +225,6 @@ def copy_unique(items, dst, stop, on_progress):
     return summary
 
 
-BYTE_CHUNK = 4096
-MEM_CAP = 64 << 20          # 单个文件整份读入内存的上限（超过走流式）
-
-
-def _read_all(path):
-    with open(long_path(path), "rb") as f:
-        return f.read()
-
-
-def _same_file(a, b, stop):
-    """流式比较两个文件，一有不同立即返回；读不了返回 None。"""
-    try:
-        with open(long_path(a), "rb") as fa, open(long_path(b), "rb") as fb:
-            while True:
-                if stop.is_set():
-                    return False
-                x = fa.read(BYTE_CHUNK)
-                y = fb.read(BYTE_CHUNK)
-                if x != y:
-                    return False
-                if not x:
-                    return True
-    except OSError:
-        return None
-
-
-def compare_size_group(base_items, extra_items, stop, cap=MEM_CAP):
-    """同一尺寸的一组：主目录读进内存，再逐个比次目录文件。
-
-    返回 (独有列表, 重复数, 无法判断数)；这一组比完，内存里的主目录副本随函数返回释放。
-    """
-    loaded = []
-    for r in base_items:
-        if stop.is_set():
-            break
-        buf = None
-        if r["size"] <= cap:
-            try:
-                buf = _read_all(r["path"])
-            except OSError:
-                buf = None
-        loaded.append((r["path"], buf))
-
-    unique, dup, unknown = [], 0, 0
-    for r in extra_items:
-        if stop.is_set():
-            break
-        buf = None
-        if r["size"] <= cap:
-            try:
-                buf = _read_all(r["path"])
-            except OSError:
-                unknown += 1
-                continue
-        same = bad = False
-        for path, bbuf in loaded:
-            if bbuf is not None and buf is not None:
-                if bbuf == buf:
-                    same = True
-                    break
-            else:                                   # 有一边太大，退回流式
-                res = _same_file(r["path"], path, stop)
-                if res is None:
-                    bad = True
-                    continue
-                if res:
-                    same = True
-                    break
-        if same:
-            dup += 1
-        elif bad:
-            unknown += 1
-        else:
-            unique.append(r)
-    return unique, dup, unknown
-
-
-def find_unique_bytes(base_rows, extra_rows, extra_root, workers, stop,
-                      on_progress, cap=MEM_CAP):
-    """逐字节模式：按尺寸分组，每组把主目录读进内存再比。返回 (items, counts)。"""
-    base_by_size, extra_by_size = {}, {}
-    for r in base_rows:
-        base_by_size.setdefault(r["size"], []).append(r)
-    for r in extra_rows:
-        extra_by_size.setdefault(r["size"], []).append(r)
-
-    unique, groups = [], []
-    for size, rows in extra_by_size.items():
-        if size in base_by_size:
-            groups.append((base_by_size[size], rows))
-        else:
-            unique.extend(rows)                     # 主目录没这个尺寸，直接独有
-
-    lock = threading.Lock()
-    done = [0]
-    total = sum(len(g[1]) for g in groups)
-    state = {"dup": 0, "unknown": 0}
-
-    def one(group):
-        u, d, un = compare_size_group(group[0], group[1], stop, cap)
-        with lock:
-            unique.extend(u)
-            state["dup"] += d
-            state["unknown"] += un
-            done[0] += len(group[1])
-            n = done[0]
-        if n % 20 == 0 or n == total:
-            on_progress(n, total)
-
-    if groups:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            list(ex.map(one, groups))
-
-    out = []
-    for r in unique:
-        item = dict(r)
-        item["rel"] = os.path.relpath(item["path"], extra_root)
-        item["checked"] = True
-        out.append(item)
-    out.sort(key=lambda it: it["rel"].lower())
-    return out, {"unique": len(out), "dup": state["dup"], "unknown": state["unknown"]}
-
-
 class UniquePage(PageBase):
     tag = "uniq"
 
@@ -293,8 +237,10 @@ class UniquePage(PageBase):
         self._counts = {"unique": 0, "dup": 0, "unknown": 0}
         self._filling = False
         self._render_token = 0
-        self._base_cache = {}        # 主目录指纹缓存（只在内存里）
-        self._extra_cache = {}       # 次目录指纹缓存
+        self._base_cache = {}        # 主目录全文指纹缓存（只在内存里）
+        self._extra_cache = {}       # 次目录全文指纹缓存
+        self._base_sample = {}       # 主目录头尾采样摘要缓存
+        self._extra_sample = {}      # 次目录头尾采样摘要缓存
         self._pending = None         # 扫描完、等待比对的中间结果
         self._scan_extra = ""        # 本次扫描用的次目录（防止中途改输入框）
         self._t0 = 0.0
@@ -323,11 +269,15 @@ class UniquePage(PageBase):
         row2 = ttk_.Frame(wrap)
         row2.pack(fill="x", pady=(8, 0))
         # 换目录就清空对应那边的缓存，避免拿旧目录的指纹去比新目录
-        self.var_base.trace_add("write", lambda *_: self._clear_cache(self._base_cache, "主目录"))
+        self.var_base.trace_add("write",
+                                lambda *_: self._clear_cache("主目录", self._base_cache,
+                                                             self._base_sample))
 
         ttk_.Label(row2, text="次目录", width=8).pack(side="left")
         self.var_extra = tk.StringVar()
-        self.var_extra.trace_add("write", lambda *_: self._clear_cache(self._extra_cache, "次目录"))
+        self.var_extra.trace_add("write",
+                                 lambda *_: self._clear_cache("次目录", self._extra_cache,
+                                                              self._extra_sample))
         ttk_.Entry(row2, textvariable=self.var_extra, width=58).pack(side="left", padx=8)
         ttk_.Button(row2, text="选择…", width=8, command=self._pick_extra).pack(side="left")
         ttk_.Label(row2, text="最小").pack(side="left", padx=(10, 4))
@@ -397,10 +347,11 @@ class UniquePage(PageBase):
     def _log(self, msg):
         self.append_log(self.log, msg)
 
-    def _clear_cache(self, cache, label):
-        if cache:
-            cache.clear()
-            self._log("[i] %s已更换，%s的指纹缓存已清空" % (label, label))
+    def _clear_cache(self, label, *caches):
+        if any(caches):
+            for c in caches:
+                c.clear()
+            self._log("[i] %s已更换，%s的缓存已清空" % (label, label))
 
     def _pick_base(self):
         d = self.app.fd.askdirectory(title="选择主目录（参照）")
@@ -495,61 +446,12 @@ class UniquePage(PageBase):
         self.worker = worker
 
     def _on_scanned(self, base_rows, extra_rows, skipped, n_base, n_extra):
-        """扫描完：按模式决定比对方式，逐字节模式下先做两次提示。"""
+        """扫描完：记录结果，进入比对。"""
         t_scan = time.time() - self._t0
         self._pending = (base_rows, extra_rows, skipped, n_base, n_extra)
-        use_hash = bool(self.app.var_use_hash.get())
+        self._run_compare(t_scan)
 
-        def abort():
-            self._pending = None
-            self.app.release()
-            self.app.progress_done()
-            self.btn_start.config(state="normal")
-            self.btn_stop.config(state="disabled")
-            self.app.set_status("已取消")
-
-        if not use_hash and not self.cancel.is_set():
-            base_sizes, extra_sizes = {}, {}
-            for r in base_rows:
-                base_sizes.setdefault(r["size"], []).append(r)
-            for r in extra_rows:
-                extra_sizes.setdefault(r["size"], []).append(r)
-            groups = [(base_sizes[s], extra_sizes[s])
-                      for s in extra_sizes if s in base_sizes]
-
-            big = max((len(b) for b, _ in groups), default=0)
-            if big > 8:
-                mem = 0
-                for b, _ in groups:
-                    if len(b) == big:
-                        mem = sum(r["size"] for r in b)
-                        break
-                if not self.app.mb.askyesno(
-                        "文件较多",
-                        "有一个尺寸下有 %d 个文件，逐字节模式会把主目录这一批\n"
-                        "全部读进内存（约 %s）再比对。\n\n继续吗？"
-                        % (big, human_size(mem)), icon="warning"):
-                    self._log("[i] 已取消比对（尺寸组过大）")
-                    abort()
-                    return
-
-            huge = sum(1 for b, e in groups for r in (b + e) if r["size"] > MEM_CAP)
-            if huge:
-                ans = self.app.mb.askyesnocancel(
-                    "大文件较多",
-                    "有 %d 个文件超过 %d MB，逐字节模式对它们会走流式比较，速度较慢。\n\n"
-                    "是：继续逐字节\n否：本次改用哈希\n取消：放弃本次扫描"
-                    % (huge, MEM_CAP // (1024 * 1024)))
-                if ans is None:
-                    self._log("[i] 已取消比对（大文件）")
-                    abort()
-                    return
-                if ans is False:
-                    use_hash = True
-
-        self._run_compare(use_hash, t_scan)
-
-    def _run_compare(self, use_hash, t_scan):
+    def _run_compare(self, t_scan):
         base_rows, extra_rows, skipped, n_base, n_extra = self._pending
         self._pending = None
         extra = self._scan_extra or self.var_extra.get().strip()
@@ -557,23 +459,28 @@ class UniquePage(PageBase):
         algo = self.app.var_algo.get()
         stop = self.cancel
         post = self.app.post
+        fast = bool(self.app.var_fast.get())
         self.app.progress_start("比对中…")
-        self._log("[i] 比对方式：%s" % ("哈希" if use_hash else "逐字节"))
+        self._log("[i] 比对方式：%s" % (
+            "快速 hash（只比大小 + 头尾 64KB）" if fast else "哈希"))
         t0 = time.time()
 
         def work():
             try:
-                if use_hash:
+                if fast:
                     stat = {}
-                    items, counts = find_unique(
-                        base_rows, extra_rows, os.path.abspath(extra), workers, stop, algo,
+                    items, counts = find_unique_fast(
+                        base_rows, extra_rows, os.path.abspath(extra), workers, stop,
                         lambda d, t: post(self.tag, "hash", (d, t)), stat=stat,
-                        base_cache=self._base_cache, extra_cache=self._extra_cache)
+                        base_sample=self._base_sample, extra_sample=self._extra_sample)
                     skipped.update(stat)
                 else:
-                    items, counts = find_unique_bytes(
+                    stat = {}
+                    items, counts = find_unique(
                         base_rows, extra_rows, os.path.abspath(extra), workers, stop,
-                        lambda d, t: post(self.tag, "hash", (d, t)))
+                        algo, lambda d, t: post(self.tag, "hash", (d, t)), stat=stat,
+                        base_cache=self._base_cache, extra_cache=self._extra_cache)
+                    skipped.update(stat)
                 post(self.tag, "done",
                      (items, counts, skipped, n_base, n_extra, t_scan, time.time() - t0))
             except Exception:
@@ -601,6 +508,9 @@ class UniquePage(PageBase):
     def _render(self, items, counts, skipped, n_base, n_extra, t_scan=0.0, t_cmp=0.0):
         self.app.release()
         self.app.progress_done()
+        self.app.set_status("找不重复：独有 %d 个（主目录已有 %d，无法判断 %d），耗时 %.1fs"
+                            % (counts["unique"], counts["dup"], counts["unknown"],
+                               t_scan + t_cmp))
         self.items = items
         self._counts = counts
         self._by_path = {it["path"]: it for it in items}
@@ -612,6 +522,9 @@ class UniquePage(PageBase):
         self._fill_rows(0, self._render_token)
 
         reused = skipped.pop("缓存复用", 0)
+        fast_dup = skipped.pop("采样判重", 0)
+        sample_reuse = skipped.pop("采样复用", 0)
+        sample_fail = skipped.pop("采样失败", 0)
         skip_txt = "，".join("%s %d" % (k, v) for k, v in sorted(skipped.items()))
         stopped = "（已停止，结果不完整）" if self.cancel.is_set() else ""
         self._log("[i] 完成%s：主目录 %d 个文件，次目录 %d 个，独有 %d 个，"
@@ -624,6 +537,12 @@ class UniquePage(PageBase):
             self._log("[!] 主目录里没有文件，次目录的文件会全部判为独有")
         if reused:
             self._log("[i] 复用上次的指纹 %d 个（没有重新读盘）" % reused)
+        if sample_reuse:
+            self._log("[i] 复用上次的采样摘要 %d 个" % sample_reuse)
+        if fast_dup:
+            self._log("[i] 其中 %d 个凭「大小 + 头尾 64KB」判为重复，未读全文" % fast_dup)
+        if sample_fail:
+            self._log("[!] 有 %d 个文件头尾 64KB 读失败，按「无法判断」处理" % sample_fail)
         if skip_txt:
             self._log("[i] 跳过明细：" + skip_txt)
         if not self.var_out.get().strip() and self._scan_extra:
@@ -820,6 +739,7 @@ class UniquePage(PageBase):
         elif kind == "error":
             self.app.release()
             self.app.progress_done()
+            self.app.set_status("出错了，详见弹窗或日志")
             self.btn_stop.config(state="disabled")
             self.btn_start.config(state="normal")
             self._log("[x] " + payload.splitlines()[-1])

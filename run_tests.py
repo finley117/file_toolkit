@@ -7,6 +7,7 @@
 所有测试都在系统临时目录里造文件，不碰真实素材。
 """
 
+import copy
 import datetime
 import json
 import os
@@ -611,31 +612,176 @@ def test_merge_execute(tmp):
           and os.listdir(os.path.join(root, "a")) == [], None)
 
 
-def test_unique_bytes(tmp):
-    print("找不重复：逐字节对比")
-    base = os.path.join(tmp, "ub_base")
-    extra = os.path.join(tmp, "ub_extra")
-    make(os.path.join(base, "a.jpg"), 100, fill=b"A")
-    make(os.path.join(base, "b.jpg"), 200, fill=b"B")
-    make(os.path.join(extra, "a_copy.jpg"), 100, fill=b"A")     # 同内容 → 重复
-    make(os.path.join(extra, "a.jpg"), 100, fill=b"Z")          # 同名不同内容 → 独有
-    make(os.path.join(extra, "b_copy.jpg"), 200, fill=b"B")     # 重复
-    make(os.path.join(extra, "c.jpg"), 50, fill=b"C")           # 尺寸没出现过 → 独有
+def test_checker_fast(tmp):
+    print("查重清理：快速 hash 分组")
+    base = os.path.join(tmp, "cf_base")
+    extra = os.path.join(tmp, "cf_extra")
+    head = b"H" * common.SAMPLE
+
+    def w(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    w(os.path.join(base, "a1.jpg"), head + b"A" * 100)
+    w(os.path.join(extra, "a2.jpg"), head + b"A" * 100)     # 与 a1 完全相同
+    w(os.path.join(base, "b1.jpg"), head + b"B" * 100)
+    w(os.path.join(extra, "b2.jpg"), head + b"C" * 100)     # 同尺寸、不同内容
+    w(os.path.join(base, "d1.jpg"), head + b"D" * 100)
+    w(os.path.join(extra, "d2.jpg"), head + b"E" * 100)     # 同尺寸、不同内容
 
     stop = threading.Event()
     b = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
     e = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
-    items, counts = unique_page.find_unique_bytes(b, e, extra, 2, stop, lambda d, t: None)
-    check("逐字节：判重与判独有正确",
-          sorted(i["rel"] for i in items) == ["a.jpg", "c.jpg"]
-          and counts["dup"] == 2 and counts["unknown"] == 0,
-          (counts, sorted(i["rel"] for i in items)))
+    rows = b + e
 
-    items2, counts2 = unique_page.find_unique_bytes(b, e, extra, 2, stop,
-                                                    lambda d, t: None, cap=10)
-    check("逐字节：流式路径结果一致",
-          sorted(i["rel"] for i in items2) == sorted(i["rel"] for i in items)
-          and counts2 == counts, (counts2, counts))
+    def run(fast):
+        r = copy.deepcopy(rows)
+        calls = [0]
+        orig = common.digest_file
+
+        def spy(path, algo, stop_ev):
+            calls[0] += 1
+            return orig(path, algo, stop_ev)
+
+        common.digest_file = spy
+        try:
+            groups = common.checker_groups(
+                r, 2, threading.Event(), DEFAULT_ALGO, False, lambda d, t: None,
+                fast=fast, sample_cache={})
+        finally:
+            common.digest_file = orig
+        return groups, calls[0]
+
+    normal, n_calls = run(False)
+    fast, f_calls = run(True)
+
+    def summary(gs):
+        return sorted((len(g["members"]), g["size"]) for g in gs)
+
+    check("快速 hash 与全量的分组结果一致", summary(fast) == summary(normal),
+          (summary(fast), summary(normal)))
+    check("快速 hash 不算全文哈希",
+          n_calls == 6 and f_calls == 0, (n_calls, f_calls))
+
+
+def test_unique_fast(tmp):
+    print("找不重复：快速 hash")
+    base = os.path.join(tmp, "uf_base")
+    extra = os.path.join(tmp, "uf_extra")
+    head = b"H" * common.SAMPLE
+
+    def w(path, data, mtime=None):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        if mtime is not None:
+            os.utime(long_path(path), (mtime, mtime))
+
+    w(os.path.join(base, "a.jpg"), head + b"A" * 100)          # 头同、尾不同
+    w(os.path.join(extra, "b.jpg"), head + b"B" * 100)
+    w(os.path.join(base, "same.jpg"), b"S" * 200, mtime=1600000000)      # 内容同、时间同
+    w(os.path.join(extra, "same_copy.jpg"), b"S" * 200, mtime=1600000000)
+    w(os.path.join(base, "late.jpg"), b"L" * 200, mtime=1600000000)      # 内容同、时间不同
+    w(os.path.join(extra, "late_copy.jpg"), b"L" * 200, mtime=1700000000)
+
+    stop = threading.Event()
+    b = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+    e = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+
+    orig = common.digest_file
+    calls = []
+
+    def spy(path, algo, stop_ev):
+        calls.append(os.path.basename(path))
+        return orig(path, algo, stop_ev)
+
+    common.digest_file = spy
+    try:
+        stat = {}
+        items, counts = unique_page.find_unique_fast(
+            b, e, extra, 2, stop, lambda d, t: None, stat=stat)
+    finally:
+        common.digest_file = orig
+
+    check("快速 hash：头尾不同 → 判独有",
+          [i["rel"] for i in items] == ["b.jpg"], [i["rel"] for i in items])
+    check("快速 hash：采样相同即判重（不看时间、不读全文）",
+          stat.get("采样判重") == 2 and not calls, (stat, calls))
+    check("快速 hash：统计正确",
+          counts == {"unique": 1, "dup": 2, "unknown": 0}, counts)
+
+
+def test_unique_fast_middle(tmp):
+    print("找不重复：快速 hash 的中段差异")
+    base = os.path.join(tmp, "um_base")
+    extra = os.path.join(tmp, "um_extra")
+    head = b"H" * common.SAMPLE
+    tail = b"T" * common.SAMPLE
+
+    def w(path, middle, mtime):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(head + middle + tail)
+        os.utime(path, (mtime, mtime))
+
+    w(os.path.join(base, "m.jpg"), b"A" * 100, 1600000000)
+    w(os.path.join(base, "m2.jpg"), b"C" * 100, 1600000000)     # 同头部，m 的“对照”
+    w(os.path.join(extra, "m_copy.jpg"), b"B" * 100, 1700000000)  # 头尾同、中间不同
+
+    stop = threading.Event()
+    b = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+    e = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+
+    orig = common.digest_file
+    calls = []
+
+    def spy(path, algo, stop_ev):
+        calls.append(os.path.basename(path))
+        return orig(path, algo, stop_ev)
+
+    common.digest_file = spy
+    try:
+        items, counts = unique_page.find_unique_fast(
+            b, e, extra, 2, stop, lambda d, t: None)
+    finally:
+        common.digest_file = orig
+
+    # 这是采样模式的已知取舍：只看头尾，中段不同也会判成重复
+    check("头尾相同、中段不同 → 采样判重复（已知取舍）",
+          counts["dup"] == 1 and counts["unique"] == 0 and not items, counts)
+    check("头尾相同、中段不同 → 不读全文",
+          not calls, calls)
+
+
+def test_unique_fast_unknown(tmp):
+    print("找不重复：快速 hash 的无法判断")
+    base = os.path.join(tmp, "uk_base")
+    extra = os.path.join(tmp, "uk_extra")
+    # 主目录这份“读不出来”，次目录同尺寸的文件不能判独有
+    make(os.path.join(base, "bad.jpg"), 300)
+    make(os.path.join(extra, "x.jpg"), 300, fill=b"X")
+
+    stop = threading.Event()
+    b = scan_rows(base, 0, False, stop, SRC_BASE, lambda n: None)[0]
+    e = scan_rows(extra, 0, False, stop, SRC_EXTRA, lambda n: None)[0]
+
+    orig = common.make_sample
+
+    def fake(path, size):
+        if os.path.basename(path) == "bad.jpg":
+            raise OSError("模拟读失败")
+        return orig(path, size)
+
+    common.make_sample = fake
+    try:
+        items, counts = unique_page.find_unique_fast(
+            b, e, extra, 2, stop, lambda d, t: None)
+    finally:
+        common.make_sample = orig
+
+    check("主目录同尺寸采样失败 → 判无法判断",
+          counts["unknown"] == 1 and counts["unique"] == 0 and not items, counts)
 
 
 def test_unique_cache(tmp):
@@ -1206,7 +1352,10 @@ def main():
         test_merge_plan(tmp)
         test_merge_execute(tmp)
         test_unique_extra(tmp)
-        test_unique_bytes(tmp)
+        test_checker_fast(tmp)
+        test_unique_fast(tmp)
+        test_unique_fast_middle(tmp)
+        test_unique_fast_unknown(tmp)
         test_unique_cache(tmp)
         test_scan_files(tmp)
         test_scan_errors(tmp)

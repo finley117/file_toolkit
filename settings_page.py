@@ -1,6 +1,6 @@
-"""设置页：放全局配置（哈希算法、线程数量、ffprobe 路径）。
+"""设置页：放全局配置（哈希算法、线程数量、ffprobe 路径、快速 hash）。
 
-这三项原本挤在顶部工具条，挪到独立页签后顶部更清爽。
+这几项原本挤在顶部工具条，挪到独立页签后顶部更清爽。
 为了让各业务页签继续用 `self.app.var_algo` / `self.app.var_workers` 读取（不改它们的代码），
 这里把 tk 变量挂回 `app`。
 """
@@ -21,11 +21,11 @@ class SettingsPage(PageBase):
         self.var_algo = tk.StringVar(value=DEFAULT_ALGO)
         self.var_workers = tk.IntVar(value=4)
         self.var_ffprobe = tk.StringVar()
-        self.var_use_hash = tk.BooleanVar(value=True)
+        self.var_fast = tk.BooleanVar(value=False)
         app.var_algo = self.var_algo
         app.var_workers = self.var_workers
         app.var_ffprobe = self.var_ffprobe
-        app.var_use_hash = self.var_use_hash
+        app.var_fast = self.var_fast
         self._build_ui(parent)
 
     def _build_ui(self, parent):
@@ -71,11 +71,13 @@ class SettingsPage(PageBase):
         ttk.Label(f, text="留空＝自动查找（exe 同级 / tools 子目录）；都没有则退回内置解析").grid(
             row=5, column=1, columnspan=3, sticky="w", padx=10, pady=(0, 12))
 
-        self.chk_hash = ttk.Checkbutton(f, text="使用哈希对比（不勾＝逐字节比对）",
-                                        variable=self.var_use_hash)
-        self.chk_hash.grid(row=6, column=0, columnspan=2, sticky="w",
+        self.chk_fast = ttk.Checkbutton(
+            f, text="快速 hash（只比大小 + 头尾 64KB，不算全文哈希）", variable=self.var_fast)
+        self.chk_fast.grid(row=6, column=0, columnspan=2, sticky="w",
                            padx=10, pady=(4, 2))
-        ttk.Label(f, text="只作用于「找不重复」页；逐字节模式不读全文时更快，但每次都要重新比").grid(
+        ttk.Label(f, text="两页都生效：「找不重复」按采样直接判重；「查重清理」也按采样判重，"
+                          "判为重复的文件会移到待移除目录，开始前会再提示一次。"
+                          "代价：头尾相同、中段不同的文件会被判成重复").grid(
             row=7, column=1, columnspan=3, sticky="w", padx=10, pady=(0, 12))
 
     def set_enabled(self, flag):
@@ -85,4 +87,4 @@ class SettingsPage(PageBase):
         st = "normal" if flag else "disabled"
         self._ff_pick.configure(state=st)
         self._ff_clear.configure(state=st)
-        self.chk_hash.configure(state=st)
+        self.chk_fast.configure(state=st)
